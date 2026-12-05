@@ -1,0 +1,31 @@
+{
+  "name": "desktop-cockpit",
+  "version": "0.1.0",
+  "private": true,
+  "main": "./out/main/index.js",
+    "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "dist": "electron-vite build && electron-builder --win"
+  },
+
+  "dependencies": {
+    "@blueprintjs/core": "^6.23.3",
+    "@blueprintjs/icons": "^6.17.0",
+    "d3": "^7.9.2",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/d3": "^7.4.3",
+    "@types/node": "^22.7.0",
+    "@types/react": "^18.3.11",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.2",
+    "electron": "^33.2.0",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "^2.3.0",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.10"
+  }
+}

@@ -1,0 +1,27 @@
+appId: de.blaubeer.energysuite
+productName: Blaubeerkuchen
+directories:
+  output: release
+files:
+  - out/**/*
+asar: true
+compression: maximum
+electronLanguages:
+  - de
+  - en-US
+extraResources:
+  - from: ../../services/simulation-engine/dist/blaubeer-engine
+    to: engine
+  - from: ../../workspace-data
+    to: workspace-data
+    filter:
+      - "**/*"
+      - "!*.wal"
+      - "!05-exports/*"
+win:
+  target:
+    - nsis
+  signAndEditExecutable: false
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
