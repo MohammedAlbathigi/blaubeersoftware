@@ -1,37 +1,38 @@
 # Blaubeerkuchen — Energiesystem- & Szenariosimulation (2030 / 2045)
 
-## Overview
+Vollständig lokal ausführbare Desktop-Plattform zur Simulation und Bewertung der deutschen Klimaziele im Stromsektor (**80 % EE bis 2030**, **Klimaneutralität 2045**) in **15-Minuten-Auflösung** auf Basis von SMARD-Marktdaten, Leitstudien und PyPSA-Kostendaten.
 
-Modulares, vollständig lokal ausführbares Desktop-Simulations- und Analysetool zur Untersuchung der deutschen Klimaziele im Stromsektor bis **2030 (80 % EE)** und **2045 (Klimaneutralität)** in **viertelstundenscharfer Auflösung** auf Basis historischer SMARD-Marktdaten und offizieller Referenzstudien.
+## Module
 
-**Module:**
-- **Anteil EE (Ist-Analyse)** — Viertelstundenscharfe Auswertung historischer SMARD-Erzeugungs- und Verbrauchsdaten (2020–2026) inkl. gestapelter Flächendarstellung, gleitender Glättung, Histogramm-Verteilung und CSV-/PNG-Export
-- **Erzeugung** — Hochskalierung von 10 historischen Wetterjahren (2016–2025) auf die Ausbauziele 2030 & 2045 (`Min / Mittel / Max`) mittels technologiespezifischer Skalierungsfaktoren, Volllaststunden-Validierung und lückenfreiem 15-Min-CSV-Export
-- **Netzlastmodell** — Viertelstundenscharfe Projektion des Nettostromverbrauchs (Basis 2025 auf 2030 & 2045), interaktiver A/B-Szenariovergleich sowie Spitzenlast- und Leistungsanalyse
-- **Speicher & Dunkelflaute** — Chronologische 15-Minuten-Dispatch-Simulation (Lastflexibilisierung/DSM, Batteriespeicher, H₂-Elektrolyse & Rückverstromung), geordnete Jahresdauerlinie (RLDC) und 7-Tage-Dunkelflauten-Stresstest
-- **Data Lineage** — Interaktiver Pipeline- und Abhängigkeitsgraph von den Rohdaten (`01-raw`) über die Parquet-/DuckDB-Speicherschicht bis in alle Berechnungsmodule und Export-Artefakte
+- **Szenario-Studio** — Zentraler Parameter-Hub (Verbrauch, Sektorkopplung, EE, gekoppelter Groß-/Heimspeicher-Mix mit CSV-Sync, PHS, H₂-Kaverne, GuD-Reserve, DSM & WACC) inkl. Bewertung im Magischen Dreieck
+- **Anteil EE (Ist-Analyse)** — Auswertung historischer SMARD-Zeitreihen (2020–2026) mit Flächendarstellung, Glättung, Histogramm und Export
+- **Erzeugung** — Skalierung von 10 Wetterjahren (2016–2025) auf Szenario- und Studienziele (`studienziele.csv`, konstante Bio-/Wasser-Basis 2025)
+- **Netzlastmodell** — 15-Min-Verbrauchsprojektion (Basis 2025), Spitzenlast-Fokus und Szenariovergleich
+- **Speicher & Dunkelflaute** — Chronologische Kaskadensimulation (Water-Filling-DSM, Batterie, PHS, Elektrolyse/H₂, Reserve), Jahresdauerlinie (RLDC) und PyPSA-Annuitätenkosten
+- **Data Lineage** — Interaktiver Abhängigkeitsgraph von `01-raw` über Parquet/DuckDB bis zu allen Modulen
+- **Blueberry-AI (Rechtes Seitenpanel, `Strg+K`)** — Lokal eingebetteter KI-Assistent (`Qwen 2.5` via `llama.cpp`) mit deterministischem Ontology-Tool-Calling, Zahlen-Verifikation und Closed-Loop-Szenario-Optimierer
 
 ## Tech Stack
 
 | Layer | Tech |
 |---|---|
-| Framework | Electron, React 18, TypeScript, Vite (`electron-vite`) |
-| Styling & Charts | Blueprint.js Icons, Custom CSS, HTML5 Dual-Canvas & D3 |
-| Backend (Local Sidecar) | Python, FastAPI, Uvicorn |
-| Data & Compute Engine | DuckDB, Polars, NumPy, Apache Parquet |
-| Packaging & Deployment | Electron-Builder & PyInstaller (Standalone Windows `.exe` / NSIS Installer) |
+| Desktop & UI | Electron, React 18, TypeScript, Vite (`electron-vite`), Blueprint.js, D3 & HTML5 Canvas |
+| Backend Sidecar | Python, FastAPI, Uvicorn |
+| Data & Compute | DuckDB, Polars, NumPy, Apache Parquet |
+| Local AI Sidecar | `llama.cpp` (`llama-server`), Qwen 2.5 (GGUF, 4-Bit), Ontology Tool-Calling & Solver |
+| Packaging | Electron-Builder & PyInstaller (Standalone Windows `.exe` & NSIS Setup-Installer) |
 
 ## Projektstruktur
 
 ```text
 blaubeersoftware/
-├── apps/
-│   └── desktop-cockpit/        # Electron Main/Sidecar + React/TypeScript Frontend
-├── services/
-│   └── simulation-engine/      # Lokaler Python-Rechenservice (FastAPI, Polars, DuckDB)
-├── workspace-data/
-│   ├── 01-raw/                 # Eingangs-CSVs (SMARD, 01_Netzlast.csv, studienziele.csv)
-│   ├── 02-processed/           # Automatisch generierte Zstd-Parquet-Zeitreihen
-│   └── 05-exports/             # Exportierte 15-Minuten-Ergebnisdateien
-├── research/                   # Begleitende Analyse-Notebooks & Excel-Abgleich
-└── tests/                      # Unit- & Energiebilanz-Tests
+├── apps/desktop-cockpit/       # Electron (Python- & LLM-Sidecar) + React/TypeScript UI
+├── services/simulation-engine/ # FastAPI, Polars-Ingest, DuckDB, Simulation, Ontology & AI-Agent
+│   └── tests/                  # Automatisierte 100-Szenarien-Evaluationssuite
+├── llm-runtime/                # Portabler llama-server + lokales GGUF-Sprachmodell (gitignored)
+└── workspace-data/
+    ├── 01-raw/                 # SMARD-CSVs, 01_Netzlast.csv, studienziele.csv, PyPSA costs_*.csv
+    ├── 02-processed/           # Komprimierte 15-Min-Parquet-Zeitreihen
+    ├── 04-scenarios/           # Gespeicherte Szenario-Snapshots (JSON)
+    └── 05-exports/             # Generierte CSV-Exporte
+```
