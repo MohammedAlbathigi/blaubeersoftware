@@ -76,7 +76,7 @@ def build_live_lineage_graph() -> dict:
         make_file_node("raw_hist_gen", "Historische Erzeugung (2016–2019)", "RAW", 0, 2, hist_gen),
         make_file_node("raw_inst_cap", "Installierte Leistung [MW]", "RAW", 0, 3, inst_cap),
         make_file_node("raw_studien", "Studienziele (2030 & 2045)", "RAW", 0, 4, studien),
-        make_file_node("raw_netzlast", "01_Netzlast.csv (Team)", "RAW", 0, 5, netzlast),
+        make_file_node("raw_netzlast", "01_Netzlast.csv (Team Verbrauch)", "RAW", 0, 5, netzlast),
         make_file_node("ds_smard_pq", "smard_15min.parquet", "DATASET", 1, 1, [SMARD_PARQUET_PATH], smard_rows),
         make_file_node("ds_ms4_pq", "ms4_15min.parquet (10 J.)", "DATASET", 1, 2, [MS4_PARQUET_PATH], ms4_rows),
         make_file_node("ds_duckdb", "blaubeer.duckdb (SQL Engine)", "DATASET", 1, 4, [DB_PATH]),

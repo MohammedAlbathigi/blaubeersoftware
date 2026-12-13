@@ -1,7 +1,7 @@
 {
-  "name": "blaubeer-energy-suite",
+  "name": "blaubeerkuchen",
   "private": true,
-  "version": "0.1.0",
+  "version": "3.9.0",
   "scripts": {
     "dev": "npm --prefix apps/desktop-cockpit run dev",
     "build:python": ".\\services\\simulation-engine\\.venv\\Scripts\\pyinstaller.exe --noconfirm --onedir --name blaubeer-engine --paths services/simulation-engine/src --collect-all duckdb --collect-all polars services/simulation-engine/src/simulation_engine/main.py --distpath services/simulation-engine/dist --workpath services/simulation-engine/build",

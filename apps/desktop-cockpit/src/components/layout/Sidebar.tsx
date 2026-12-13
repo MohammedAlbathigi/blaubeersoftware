@@ -9,11 +9,9 @@ export type ModuleId =
   | "erzeugung"
   | "netzlast"
   | "dunkelflaute"
+  | "scenario-studio"
   | "lineage"
-  | "data-health"
-  | "ontology-catalog"
-  | "scenario-diff"
-  | "data-hub";
+;
 
 type MenuItem = {
   id: ModuleId;
@@ -24,17 +22,14 @@ type MenuItem = {
 
 export const ANALYSIS_MODULES: readonly MenuItem[] = [
   { id: "analyse", label: "Anteil EE (Ist-Analyse)", icon: "globe", color: "#45c01f" },
+  { id: "scenario-studio", label: "Szenario-Studio", icon: "control", color: "#3b82f6" },
   { id: "erzeugung", label: "Erzeugung", icon: "lightbulb", color: "#eab308" },
   { id: "netzlast", label: "Netzlastmodell", icon: "flash", color: "#f59e0b" },
   { id: "dunkelflaute", label: "Speicher & Dunkelflaute", icon: "shield", color: "#06b6d4" },
 ];
 
 export const PLATFORM_MODULES: readonly MenuItem[] = [
-  { id: "lineage", label: "Data Lineage", icon: "diagram-tree", color: "#60a5fa" },
-  { id: "data-health", label: "Data Health (TÜV)", icon: "pulse", color: "#34d399" },
-  { id: "ontology-catalog", label: "Studien- & Kostenkatalog", icon: "cube", color: "#fbbf24" },
-  { id: "scenario-diff", label: "Szenario-Versionen", icon: "git-branch", color: "#c084fc" },
-  { id: "data-hub", label: "Data Hub (Import/Excel)", icon: "import", color: "#94a3b8" },
+  { id: "lineage", label: "Data Lineage", icon: "diagram-tree", color: "#60a5fa" }
 ];
 
 const STORAGE_KEY = "blaubeer_sidebar_collapsed";
@@ -101,19 +96,9 @@ export default function Sidebar({ activeModule, onSelectModule, engineReady }: S
         <div className="sidebar-search-wrapper">
           <div className="sidebar-search">
             <Icon icon="search" size={13} />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Modul suchen …"
-            />
+            <input type="text" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Modul suchen …" />
             {search && (
-              <button
-                type="button"
-                className="sidebar-search-clear"
-                onClick={() => setSearch("")}
-                aria-label="Suche löschen"
-              >
+              <button type="button" className="sidebar-search-clear" onClick={() => setSearch("")} aria-label="Suche löschen">
                 <Icon icon="cross" size={12} />
               </button>
             )}

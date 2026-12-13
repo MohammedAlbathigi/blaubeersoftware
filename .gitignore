@@ -14,6 +14,10 @@ services/simulation-engine/build/
 services/simulation-engine/dist/
 *.spec
 
+# Gebuendeltes lokales KI-Modell & llama.cpp Binaries (~5,2 GB!)
+llm-runtime/
+*.gguf
+
 # Python-Umgebung & Caches
 .venv/
 venv/
@@ -31,10 +35,11 @@ workspace-data/02-processed/*.parquet
 workspace-data/04-scenarios/*.json
 workspace-data/05-exports/*.csv
 
-# Grosse SMARD-Rohdaten ignorieren (kleine Konfig-CSVs aber erlauben!)
+# Grosse SMARD-Rohdaten ignorieren (kleine Konfig- & Kosten-CSVs aber erlauben!)
 workspace-data/01-raw/*.csv
 !workspace-data/01-raw/studienziele.csv
 !workspace-data/01-raw/smard_installierte_leistung.csv
+!workspace-data/01-raw/costs_*_software_speicher*.csv
 
 # Betriebssystem & lokale Umgebungsvariablen
 .DS_Store

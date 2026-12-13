@@ -2,5 +2,10 @@
   "python.defaultInterpreterPath": "services/simulation-engine/.venv/Scripts/python.exe",
   "python.analysis.extraPaths": [
     "./services/simulation-engine/src"
-  ]
+  ],
+  "files.watcherExclude": {
+    "**/release/**": true,
+    "**/dist/**": true,
+    "**/build/**": true
+  }
 }

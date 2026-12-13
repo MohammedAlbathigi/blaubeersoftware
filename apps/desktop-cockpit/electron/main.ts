@@ -1,19 +1,40 @@
-import { app, BrowserWindow, ipcMain } from 'electron'
+import { app, BrowserWindow, ipcMain, Menu } from 'electron'
 import { join } from 'path'
+import { startLlmSidecar, stopLlmSidecar } from './llm-sidecar'
 import { getEngineBaseUrl, startPythonSidecar, stopPythonSidecar } from './python-sidecar'
 
 ipcMain.handle('get-engine-url', () => getEngineBaseUrl())
 
 async function createWindow(): Promise<void> {
-  await startPythonSidecar()
+  Menu.setApplicationMenu(null)
+
+  const llmUrl = await startLlmSidecar()
+  await startPythonSidecar(llmUrl ? { BLAUBEER_LLM_URL: llmUrl } : {})
+
+    const iconPath = app.isPackaged
+    ? join(__dirname, '../renderer/icon.ico')
+    : join(__dirname, '../../public/icon.ico')
 
   const win = new BrowserWindow({
-    width: 1050,
-    height: 700,
-    title: 'Blaubeer-Software (Hybrid Cockpit)',
+    width: 1440,
+    height: 900,
+    title: 'Blaubeerkuchen',
+    icon: iconPath,
+    autoHideMenuBar: true,
+    fullscreenable: true,
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true
+    }
+  })
+
+  // F11 schaltet Vollbild ein/aus (und Esc verlaesst Vollbild)
+  win.webContents.on('before-input-event', (event, input) => {
+    if (input.type === 'keyDown' && input.key === 'F11') {
+      event.preventDefault()
+      win.setFullScreen(!win.isFullScreen())
+    } else if (input.type === 'keyDown' && input.key === 'Escape' && win.isFullScreen()) {
+      win.setFullScreen(false)
     }
   })
 
@@ -26,11 +47,14 @@ async function createWindow(): Promise<void> {
 
 app.whenReady().then(createWindow)
 
-app.on('window-all-closed', () => {
+function shutdownAll(): void {
   stopPythonSidecar()
+  stopLlmSidecar()
+}
+
+app.on('window-all-closed', () => {
+  shutdownAll()
   app.quit()
 })
 
-app.on('will-quit', () => {
-  stopPythonSidecar()
-})
+app.on('will-quit', shutdownAll)

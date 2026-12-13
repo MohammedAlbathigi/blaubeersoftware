@@ -1,11 +1,15 @@
 appId: de.blaubeer.energysuite
 productName: Blaubeerkuchen
+electronDist: node_modules/electron/dist
 directories:
-  output: release
+  output: C:/Users/titus/Desktop/Blaubeerkuchen-Release
 files:
   - out/**/*
 asar: true
-compression: maximum
+asarUnpack:
+  - "**/*.ico"
+  - "**/*.png"
+compression: normal
 electronLanguages:
   - de
   - en-US
@@ -18,10 +22,16 @@ extraResources:
       - "**/*"
       - "!*.wal"
       - "!05-exports/*"
+  - from: ../../llm-runtime
+    to: llm
 win:
+  icon: public/icon.ico
   target:
     - nsis
-  signAndEditExecutable: false
+  signExecutable: false
 nsis:
   oneClick: false
+  perMachine: false
   allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true

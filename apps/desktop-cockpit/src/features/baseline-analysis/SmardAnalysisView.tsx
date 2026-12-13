@@ -1128,9 +1128,6 @@ export default function SmardAnalysisView({
               <option value="generation">Bezug: Gesamterzeugung</option>
             </select>
           )}
-          <button type="button" onClick={handleIngest} disabled={ingesting} style={BTN_STYLE}>
-            {ingesting ? "Importiere..." : "SMARD-CSVs neu einlesen"}
-          </button>
           {model && !loading && (
             <>
               <button type="button" onClick={handleExportPng} style={BTN_STYLE}>PNG speichern</button>

@@ -26,12 +26,21 @@ type UnpackedYear = {
   carriersGw: Float64Array[];
   totalGw: Float64Array;
   prefixCarriers: Float64Array[];
+  minGw: number;
+  peakGw: number;
   maxGw: number;
 };
 
 function buildPrefix(arr: Float64Array): Float64Array {
   const out = new Float64Array(arr.length + 1);
   for (let i = 0; i < arr.length; i += 1) out[i + 1] = out[i] + arr[i];
+  return out;
+}
+
+function scaleArray(src: Float64Array, factor: number): Float64Array {
+  if (Math.abs(factor - 1) < 1e-6) return src;
+  const out = new Float64Array(src.length);
+  for (let i = 0; i < src.length; i += 1) out[i] = src[i] * factor;
   return out;
 }
 
@@ -51,14 +60,20 @@ function drawRoundedRect(ctx: CanvasRenderingContext2D, w: number, h: number, r:
 
 export default function Ms4InteractiveChart({
   engineUrl,
-  scenarioId,
   scenarioName,
   weatherYear,
+  pvRatio,
+  windOnRatio,
+  windOffRatio,
+  onExtremesComputed,
 }: {
   engineUrl: string;
-  scenarioId: string;
   scenarioName: string;
   weatherYear: number;
+  pvRatio: number;
+  windOnRatio: number;
+  windOffRatio: number;
+  onExtremesComputed?: (minGw: number, maxGw: number) => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -69,27 +84,24 @@ export default function Ms4InteractiveChart({
   const [mode, setMode] = useState<"stacked" | "line">("stacked");
   const [isZoomed, setIsZoomed] = useState(false);
 
+  // Basis-Zeitreihe fuer das gewaehlte Wetterjahr laden (immer ueber Referenz mittel_2030)
   useEffect(() => {
     let cancelled = false;
-    const url =
-      engineUrl +
-      "/ms4/binary?scenario_id=" +
-      encodeURIComponent(scenarioId) +
-      "&weather_year=" +
-      String(weatherYear);
+    const url = engineUrl + "/ms4/binary?scenario_id=mittel_2030&weather_year=" + String(weatherYear);
 
     fetch(url)
-      .then((r) => r.arrayBuffer())
+      .then((r) => (r.ok ? r.arrayBuffer() : null))
       .then((buf) => {
-        if (!cancelled) setBuffer(buf);
+        if (!cancelled && buf) setBuffer(buf);
       })
       .catch(console.error);
 
     return () => {
       cancelled = true;
     };
-  }, [engineUrl, scenarioId, weatherYear]);
+  }, [engineUrl, weatherYear]);
 
+  // Exakt auf die Leistungen (PV, Wind Onshore, Wind Offshore) des aktiven Szenarios skalieren!
   const series = useMemo<UnpackedYear | null>(() => {
     if (!buffer || buffer.byteLength < 56) return null;
     const count = Math.floor(buffer.byteLength / 56);
@@ -97,28 +109,25 @@ export default function Ms4InteractiveChart({
 
     const times = new Float64Array(buffer, 0 * f64, count);
     const ends = new Float64Array(buffer, 1 * f64, count);
-    const carriersGw = [
-      new Float64Array(buffer, 2 * f64, count),
-      new Float64Array(buffer, 3 * f64, count),
-      new Float64Array(buffer, 4 * f64, count),
-      new Float64Array(buffer, 5 * f64, count),
-      new Float64Array(buffer, 6 * f64, count),
-    ];
+    const bioGw = new Float64Array(buffer, 2 * f64, count);
+    const hydroGw = new Float64Array(buffer, 3 * f64, count);
+    const woffGw = scaleArray(new Float64Array(buffer, 4 * f64, count), windOffRatio);
+    const wonGw = scaleArray(new Float64Array(buffer, 5 * f64, count), windOnRatio);
+    const pvGw = scaleArray(new Float64Array(buffer, 6 * f64, count), pvRatio);
 
+    const carriersGw = [bioGw, hydroGw, woffGw, wonGw, pvGw];
     const totalGw = new Float64Array(count);
-    let peak = 20;
+    let minVal = Infinity;
+    let peakVal = 0;
+
     for (let i = 0; i < count; i += 1) {
-      const sum =
-        carriersGw[0][i] +
-        carriersGw[1][i] +
-        carriersGw[2][i] +
-        carriersGw[3][i] +
-        carriersGw[4][i];
+      const sum = bioGw[i] + hydroGw[i] + woffGw[i] + wonGw[i] + pvGw[i];
       totalGw[i] = sum;
-      if (sum > peak) peak = sum;
+      if (sum < minVal) minVal = sum;
+      if (sum > peakVal) peakVal = sum;
     }
 
-    const maxGw = Math.ceil(peak / 25) * 25;
+    const maxGw = Math.max(25, Math.ceil(peakVal / 25) * 25);
     return {
       count,
       times,
@@ -126,9 +135,17 @@ export default function Ms4InteractiveChart({
       carriersGw,
       totalGw,
       prefixCarriers: carriersGw.map(buildPrefix),
+      minGw: Number.isFinite(minVal) ? minVal : 0,
+      peakGw: peakVal,
       maxGw,
     };
-  }, [buffer]);
+  }, [buffer, pvRatio, windOnRatio, windOffRatio]);
+
+  useEffect(() => {
+    if (series && onExtremesComputed) {
+      onExtremesComputed(series.minGw, series.peakGw);
+    }
+  }, [series, onExtremesComputed]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -185,7 +202,6 @@ export default function Ms4InteractiveChart({
     function drawChart() {
       prep(chartCtx!, chartCanvas!);
 
-      // Gitter & Achsen
       chartCtx!.save();
       chartCtx!.strokeStyle = "#e5e7eb";
       chartCtx!.lineWidth = 1;

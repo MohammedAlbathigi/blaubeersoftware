@@ -26,30 +26,28 @@ async function waitForHealth(url: string, timeoutMs = 15000): Promise<void> {
       const res = await fetch(url + '/health')
       if (res.ok) return
     } catch {
-      // Engine startet noch...
+      // Python startet noch...
     }
     await new Promise((r) => setTimeout(r, 150))
   }
   throw new Error('Python-Service hat nicht rechtzeitig geantwortet.')
 }
 
-export async function startPythonSidecar(): Promise<string> {
+export async function startPythonSidecar(extraEnv: Record<string, string> = {}): Promise<string> {
   const port = await findFreePort()
   engineBaseUrl = 'http://127.0.0.1:' + String(port)
 
   if (app.isPackaged) {
-    // PRODUKTIV-MODUS (fertige .exe): Startet mitgelieferte blaubeer-engine.exe
     const exeName = process.platform === 'win32' ? 'blaubeer-engine.exe' : 'blaubeer-engine'
     const engineExe = join(process.resourcesPath, 'engine', exeName)
     const packagedDataDir = join(process.resourcesPath, 'workspace-data')
 
     pyProcess = spawn(engineExe, ['--port', String(port)], {
-      env: { ...process.env, BLAUBEER_DATA_DIR: packagedDataDir },
+      env: { ...process.env, ...extraEnv, BLAUBEER_DATA_DIR: packagedDataDir },
       windowsHide: true,
       shell: false
     })
   } else {
-    // ENTWICKLUNGS-MODUS (npm run dev): Startet lokale .venv
     const repoRoot = resolve(__dirname, '../../../..')
     const engineRoot = join(repoRoot, 'services', 'simulation-engine')
     const srcDir = join(engineRoot, 'src')
@@ -68,7 +66,7 @@ export async function startPythonSidecar(): Promise<string> {
 
     pyProcess = spawn(pythonBin, ['-m', 'simulation_engine.main', '--port', String(port)], {
       cwd: srcDir,
-      env: { ...process.env, PYTHONPATH: srcDir, BLAUBEER_DATA_DIR: devDataDir },
+      env: { ...process.env, ...extraEnv, PYTHONPATH: srcDir, BLAUBEER_DATA_DIR: devDataDir },
       windowsHide: true,
       shell: false
     })

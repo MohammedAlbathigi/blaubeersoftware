@@ -1,22 +1,77 @@
 import { unpackBinaryFromDuckDb, type DbBinaryData, type DbMetaResponse } from "../baseline-analysis/smardDataModel";
-import { parseNetzlastCsv } from "../netzlast/netzlastModel";
+import type { ScenarioRecord } from "../scenario-studio/ScenarioStudioView";
 
-export type ScenarioParams = {
+export type CostYearNumber = 2025 | 2030 | 2040 | 2045 | 2050;
+
+export type TechCostParams = Record<string, number>;
+
+export type YearCostRecord = {
+  year: CostYearNumber;
+  csvFile: string | null;
+  defaultUtilitySharePct: number;
+  technologies: {
+    "utility battery": TechCostParams;
+    "home battery": TechCostParams;
+    electrolysis: TechCostParams;
+    "hydrogen storage underground": TechCostParams;
+    hydrogen_reconversion_CCGT: TechCostParams;
+    PHS: TechCostParams;
+    [key: string]: TechCostParams;
+  };
+};
+
+export type StorageCostCatalog = {
+  years: CostYearNumber[];
+  data: Record<string, YearCostRecord>;
+};
+
+export type BatteryMixMetrics = {
+  utilityWeight: number;
+  homeWeight: number;
+  invPowerEurKw: number;
+  invEnergyEurKwh: number;
+  fomPct: number;
+  vomEurMwh: number;
+  etaOneWay: number;
+  etaRteAc: number;
+  lifetimePowerY: number;
+  lifetimeEnergyY: number;
+};
+
+// Exakt alle Regler-Parameter laut PDF Abschnitt 1.2 (Seiten 3-4)
+export type StorageScenarioParams = {
   id: string;
-  shortLabel: string;
-  year: number;
   name: string;
+  targetYear: CostYearNumber;
+  // Erzeugung & Nachfrage (aus aktivem Szenario uebernommen, optional feinjustierbar)
   demandTwh: number;
-  sectorCouplingSharePct: number;
   pvGw: number;
   windOnGw: number;
   windOffGw: number;
   biomassGw: number;
   hydroGw: number;
+  // Kurzzeitspeicher (Batterie + Mix)
   batteryPowerGw: number;
   batteryCapGwh: number;
-  dsmSharePct: number;
+  utilityBatterySharePct: number;
+  homeBatterySharePct: number;
+  batteryInitSocPct: number;
+  batteryMinSocPct: number;
+  // Kurzzeitspeicher Optional (Pumpspeicher PHS)
+  phsPowerGw: number;
+  phsCapGwh: number;
+  // Langzeitspeicher (H2)
   electrolyzerGw: number;
+  h2CapTwh: number;
+  h2InitSocPct: number;
+  h2ReconversionGw: number;
+  // Flexibilisierung (DSM)
+  sectorCouplingSharePct: number;
+  dsmSharePct: number;
+  dsmWindowHours: number;
+  dsmReboundFactor: number;
+  // Wirtschaftlichkeit
+  waccPct: number;
 };
 
 export type NormalizedSeries = {
@@ -33,34 +88,49 @@ export type NormalizedSeries = {
   baseLoadMwh: Float64Array;
 };
 
+export type CostBreakdown = {
+  batteryAnnualMioEur: number;
+  phsAnnualMioEur: number;
+  electrolysisAnnualMioEur: number;
+  h2CavernAnnualMioEur: number;
+  h2GuDAnnualMioEur: number;
+  capexAnnualBnEur: number;
+  opexAnnualBnEur: number;
+  totalStorageAnnualBnEur: number;
+};
+
 export type SimulationResult = {
   count: number;
-  scaleToFullYear: number;
   demandArr: Float64Array;
   eeRawArr: Float64Array;
   resBeforeFlex: Float64Array;
   resAfterFlex: Float64Array;
   batterySocPct: Float64Array;
+  h2SocPct: Float64Array;
   totalDemandTwh: number;
   grossEeTwh: number;
   curtailedTwh: number;
   curtailedPct: number;
   batteryDischargedTwh: number;
+  phsDischargedTwh: number;
   h2ProducedTwh: number;
   h2ReconvertedTwh: number;
-  fossilBackupTwh: number;
+  unservedDeficitTwh: number;
   usableEeSharePct: number;
+  // Abschnitt 3.4: Dunkelflauten-Kennzahlen inkl. exaktem Spitzenzeitpunkt & Dauer!
   peakBackupGw: number;
-  peakSurplusGw: number;
-  co2MioTons: number;
+  peakBackupIdx: number;
+  peakBackupTimestampMs: number;
+  max7dDeficitTwh: number;
+  maxConsecutiveDeficitHours: number;
   dunkelflauteStartIdx: number;
   surplusWeekStartIdx: number;
+  co2MioTons: number;
+  batteryMix: BatteryMixMetrics;
+  costs: CostBreakdown;
 };
 
-export const HISTORICAL_GW: Record<
-  number,
-  { pv: number; windOn: number; windOff: number; bio: number; hydro: number }
-> = {
+export const HISTORICAL_GW: Record<number, { pv: number; windOn: number; windOff: number; bio: number; hydro: number }> = {
   2019: { pv: 49.0, windOn: 53.9, windOff: 7.5, bio: 8.6, hydro: 5.6 },
   2020: { pv: 53.7, windOn: 54.4, windOff: 7.7, bio: 8.7, hydro: 5.6 },
   2021: { pv: 59.3, windOn: 56.1, windOff: 7.8, bio: 8.8, hydro: 5.6 },
@@ -71,67 +141,93 @@ export const HISTORICAL_GW: Record<
   2026: { pv: 118.0, windOn: 68.0, windOff: 10.8, bio: 9.0, hydro: 5.6 },
 };
 
-const SHORT_LABELS: Record<string, string> = {
-  min_2030: "2030 Min",
-  mittel_2030: "2030 Mittel (EEG)",
-  max_2030: "2030 Max",
-  min_2045: "2045 Min",
-  mittel_2045: "2045 Mittel",
-  max_2045: "2045 Max",
-};
+export function snapToCostYear(yr: number): CostYearNumber {
+  if (yr <= 2027) return 2025;
+  if (yr <= 2034) return 2030;
+  if (yr <= 2042) return 2040;
+  if (yr <= 2047) return 2045;
+  return 2050;
+}
 
-// Baut die 6 offiziellen Pakete direkt aus studienziele.csv (/ms4/scenarios) + 01_Netzlast.csv auf
-export async function fetchStudyPackages(engineUrl: string): Promise<ScenarioParams[]> {
-  let min2030Twh = 516;
-  let mittel2030Twh = 609;
-  let max2030Twh = 722;
+// Formel 3.5: Annuitaetenfaktor ANF(i, n)
+export function annuityFactor(waccPct: number, lifetimeYears: number): number {
+  const n = Math.max(1, lifetimeYears);
+  const i = waccPct / 100;
+  if (i <= 1e-6) return 1 / n;
+  const q = Math.pow(1 + i, n);
+  return (i * q) / (q - 1);
+}
 
-  try {
-    const nlRes = await fetch(engineUrl + "/netzlast/raw");
-    if (nlRes.ok) {
-      const parsed = parseNetzlastCsv(await nlRes.text());
-      min2030Twh = Math.round(parsed.meta.minTwh);
-      mittel2030Twh = Math.round(parsed.meta.mittelTwh);
-      max2030Twh = Math.round(parsed.meta.maxTwh);
-    }
-  } catch {
-    // Standardwerte 516 / 609 / 722 TWh nutzen
-  }
+// Formel 3.1: Dynamische Gewichtung Grossbatterie vs. Heimspeicher
+export function computeBatteryMix(yearRec: YearCostRecord, utilitySharePct: number): BatteryMixMetrics {
+  const wUtil = Math.max(0, Math.min(1, utilitySharePct / 100));
+  const wHome = 1 - wUtil;
+  const u = yearRec.technologies["utility battery"];
+  const h = yearRec.technologies["home battery"];
 
-  const demandDefaults: Record<string, { twh: number; sec: number; batGw: number; batGwh: number; dsm: number; h2Gw: number }> = {
-    min_2030: { twh: min2030Twh, sec: 20, batGw: 45, batGwh: 90, dsm: 25, h2Gw: 5 },
-    mittel_2030: { twh: mittel2030Twh, sec: 24, batGw: 60, batGwh: 120, dsm: 35, h2Gw: 10 },
-    max_2030: { twh: max2030Twh, sec: 28, batGw: 85, batGwh: 190, dsm: 50, h2Gw: 15 },
-    min_2045: { twh: 900, sec: 42, batGw: 110, batGwh: 300, dsm: 55, h2Gw: 35 },
-    mittel_2045: { twh: 1050, sec: 48, batGw: 140, batGwh: 400, dsm: 65, h2Gw: 48 },
-    max_2045: { twh: 1267, sec: 52, batGw: 165, batGwh: 480, dsm: 70, h2Gw: 60 },
+  const mix = (key: string, fb: number) => wUtil * (u?.[key] ?? fb) + wHome * (h?.[key] ?? fb);
+  const etaOneWay = mix("efficiency", 0.955);
+
+  return {
+    utilityWeight: wUtil,
+    homeWeight: wHome,
+    invPowerEurKw: mix("investment_power", 263.98),
+    invEnergyEurKwh: mix("investment_energy", 234.65),
+    fomPct: mix("FOM", 0.2512),
+    vomEurMwh: mix("VOM", 0.0),
+    etaOneWay,
+    etaRteAc: etaOneWay * etaOneWay,
+    lifetimePowerY: mix("lifetime_power", 10.0),
+    lifetimeEnergyY: mix("lifetime_energy", 22.5),
   };
+}
 
-  const res = await fetch(engineUrl + "/ms4/scenarios");
-  const json = await res.json();
-  const list = json.scenarios || [];
+export function buildParamsFromStudioScenario(
+  rec: ScenarioRecord | undefined,
+  catalog: StorageCostCatalog | null
+): StorageScenarioParams {
+  const p = rec?.params;
+  const targetYear = snapToCostYear(p?.target_year ?? 2030);
+  const defaultUtil = catalog?.data[String(targetYear)]?.defaultUtilitySharePct ?? (targetYear >= 2045 ? 70.0 : 45.0);
 
-  return list.map((item: { scenario_id: string; name: string; target_year: number; p_inst_neu_mw: Record<string, number> }) => {
-    const def = demandDefaults[item.scenario_id] ?? demandDefaults.mittel_2030;
-    const p = item.p_inst_neu_mw;
-    return {
-      id: item.scenario_id,
-      shortLabel: SHORT_LABELS[item.scenario_id] ?? item.name,
-      year: item.target_year,
-      name: item.name,
-      demandTwh: def.twh,
-      sectorCouplingSharePct: def.sec,
-      pvGw: Math.round((p.pv ?? 162000) / 100) / 10,
-      windOnGw: Math.round((p.wind_onshore ?? 93000) / 100) / 10,
-      windOffGw: Math.round((p.wind_offshore ?? 25000) / 100) / 10,
-      biomassGw: Math.round((p.biomass ?? 5000) / 100) / 10,
-      hydroGw: Math.round((p.hydro ?? 5200) / 100) / 10,
-      batteryPowerGw: def.batGw,
-      batteryCapGwh: def.batGwh,
-      dsmSharePct: def.dsm,
-      electrolyzerGw: def.h2Gw,
-    };
-  });
+  const sectorTwh = p ? p.ev_millions * 2.6 + p.heat_pumps_millions * 4.5 + p.electrolysis_twh : 180;
+  const totalTwh = rec?.result.total_demand_twh ?? (p ? p.base_demand_twh + sectorTwh : 727);
+  const utilPct = p?.utility_battery_share_pct ?? defaultUtil;
+
+  return {
+    id: p?.scenario_id ?? "preset-2030",
+    name: p?.name ?? "2030 Referenz",
+    targetYear,
+    demandTwh: Math.round(totalTwh),
+    pvGw: p?.pv_gw ?? 215,
+    windOnGw: p?.wind_onshore_gw ?? 115,
+    windOffGw: p?.wind_offshore_gw ?? 30,
+    biomassGw: p?.biomass_gw ?? 8.5,
+    hydroGw: p?.hydro_gw ?? 5.2,
+    batteryPowerGw: p?.battery_power_gw ?? 60,
+    batteryCapGwh: p?.battery_gwh ?? 120,
+    utilityBatterySharePct: utilPct,
+    homeBatterySharePct: p?.home_battery_share_pct ?? Math.round((100 - utilPct) * 10) / 10,
+    batteryInitSocPct: p?.battery_init_soc_pct ?? 50,
+    batteryMinSocPct: p?.battery_min_soc_pct ?? 10,
+    phsPowerGw: p?.phs_power_gw ?? 6.5,
+    phsCapGwh: p?.phs_cap_gwh ?? 40,
+    electrolyzerGw: p?.electrolyzer_gw ?? p?.seasonal_power_gw ?? 20,
+    h2CapTwh: p?.seasonal_h2_twh ?? (targetYear >= 2045 ? 50 : 5),
+    h2InitSocPct: p?.h2_init_soc_pct ?? 65,
+    h2ReconversionGw: p?.reserve_gw ?? 35,
+    sectorCouplingSharePct: p?.sector_coupling_share_pct ?? Math.round(Math.min(65, Math.max(5, (sectorTwh / Math.max(1, totalTwh)) * 100))),
+    dsmSharePct: p?.dsm_share_pct ?? 30,
+    dsmWindowHours: p?.dsm_window_hours ?? 24,
+    dsmReboundFactor: p?.dsm_rebound_factor ?? 1.0,
+    waccPct: p?.wacc_pct ?? 6.0,
+  };
+}
+
+export async function fetchStorageCostCatalog(engineUrl: string): Promise<StorageCostCatalog | null> {
+  const res = await fetch(engineUrl + "/storage-costs");
+  if (!res.ok) return null;
+  return res.json();
 }
 
 export async function fetchDuckDbRawForDunkelflaute(engineUrl: string): Promise<DbBinaryData | null> {
@@ -139,243 +235,348 @@ export async function fetchDuckDbRawForDunkelflaute(engineUrl: string): Promise<
   if (!metaRes.ok) return null;
   const meta: DbMetaResponse = await metaRes.json();
   if (!meta.loaded || meta.count === 0) return null;
-
   const binRes = await fetch(engineUrl + "/ist-analyse/binary?nuclear_zero_rule=true");
   if (!binRes.ok) return null;
   return unpackBinaryFromDuckDb(await binRes.arrayBuffer(), meta);
 }
 
 export function buildNormalizedSeries(raw: DbBinaryData, yearFilter: number | "all"): NormalizedSeries | null {
-  const indices: number[] = [];
+  const idx: number[] = [];
   for (let i = 0; i < raw.count; i += 1) {
     const yr = new Date(raw.starts[i]).getUTCFullYear();
     if (yr > 2025) continue;
-    if (yearFilter === "all" || yr === yearFilter) indices.push(i);
+    if (yearFilter === "all" || yr === yearFilter) idx.push(i);
   }
-  if (indices.length === 0) return null;
+  if (idx.length === 0) return null;
 
-  const n = indices.length;
-  const starts = new Float64Array(n);
-  const ends = new Float64Array(n);
-  const pvPerGw = new Float64Array(n);
-  const windOnPerGw = new Float64Array(n);
-  const windOffPerGw = new Float64Array(n);
-  const hydroPerGw = new Float64Array(n);
-  const bioPerGw = new Float64Array(n);
-  const otherEeMwh = new Float64Array(n);
-  const baseLoadMwh = new Float64Array(n);
+  const n = idx.length;
+  const out: NormalizedSeries = {
+    count: n,
+    label: yearFilter === "all" ? "Mehrjahres-Stresstest" : "Wetterjahr " + String(yearFilter),
+    starts: new Float64Array(n),
+    ends: new Float64Array(n),
+    pvPerGw: new Float64Array(n),
+    windOnPerGw: new Float64Array(n),
+    windOffPerGw: new Float64Array(n),
+    hydroPerGw: new Float64Array(n),
+    bioPerGw: new Float64Array(n),
+    otherEeMwh: new Float64Array(n),
+    baseLoadMwh: new Float64Array(n),
+  };
 
   for (let k = 0; k < n; k += 1) {
-    const idx = indices[k];
-    const ts = raw.starts[idx];
-    const yr = new Date(ts).getUTCFullYear();
-    const ref = HISTORICAL_GW[yr] ?? HISTORICAL_GW[2023];
-
-    starts[k] = ts;
-    ends[k] = raw.ends[idx];
-    bioPerGw[k] = raw.renewableCarriers[0][idx] / ref.bio;
-    hydroPerGw[k] = raw.renewableCarriers[1][idx] / ref.hydro;
-    otherEeMwh[k] = raw.renewableCarriers[2][idx];
-    windOffPerGw[k] = raw.renewableCarriers[3][idx] / ref.windOff;
-    windOnPerGw[k] = raw.renewableCarriers[4][idx] / ref.windOn;
-    pvPerGw[k] = raw.renewableCarriers[5][idx] / ref.pv;
-    baseLoadMwh[k] = raw.hasConsumption && raw.consumptionTotals[idx] > 0 ? raw.consumptionTotals[idx] : raw.generationTotals[idx];
+    const i = idx[k];
+    const ref = HISTORICAL_GW[new Date(raw.starts[i]).getUTCFullYear()] ?? HISTORICAL_GW[2023];
+    out.starts[k] = raw.starts[i];
+    out.ends[k] = raw.ends[i];
+    out.bioPerGw[k] = raw.renewableCarriers[0][i] / ref.bio;
+    out.hydroPerGw[k] = raw.renewableCarriers[1][i] / ref.hydro;
+    out.otherEeMwh[k] = raw.renewableCarriers[2][i];
+    out.windOffPerGw[k] = raw.renewableCarriers[3][i] / ref.windOff;
+    out.windOnPerGw[k] = raw.renewableCarriers[4][i] / ref.windOn;
+    out.pvPerGw[k] = raw.renewableCarriers[5][i] / ref.pv;
+    out.baseLoadMwh[k] = raw.hasConsumption && raw.consumptionTotals[i] > 0 ? raw.consumptionTotals[i] : raw.generationTotals[i];
   }
-
-  return {
-    count: n,
-    label: yearFilter === "all" ? "Mehrjahres-Zeitreihe (2020–2025)" : "Wetterjahr " + String(yearFilter),
-    starts,
-    ends,
-    pvPerGw,
-    windOnPerGw,
-    windOffPerGw,
-    hydroPerGw,
-    bioPerGw,
-    otherEeMwh,
-    baseLoadMwh,
-  };
+  return out;
 }
 
-export function runQuarterHourSimulation(aligned: NormalizedSeries, params: ScenarioParams): SimulationResult {
-  const n = aligned.count;
-  const scaleToFullYear = 35_040 / Math.max(1, n);
+export function runQuarterHourSimulation(
+  a: NormalizedSeries,
+  p: StorageScenarioParams,
+  costYearRec: YearCostRecord
+): SimulationResult {
+  const n = a.count;
+  const dt = 0.25;
+  const scale = 35_040 / Math.max(1, n);
 
-  const eeRawArr = new Float64Array(n);
-  let rawLoadSumMwh = 0;
+  const batMix = computeBatteryMix(costYearRec, p.utilityBatterySharePct);
+  const phsTech = costYearRec.technologies.PHS ?? {};
+  const ptgTech = costYearRec.technologies.electrolysis ?? {};
+  const cavTech = costYearRec.technologies["hydrogen storage underground"] ?? {};
+  const gudTech = costYearRec.technologies.hydrogen_reconversion_CCGT ?? {};
 
+  const ee = new Float64Array(n);
+  let rawLoad = 0;
   for (let i = 0; i < n; i += 1) {
-    eeRawArr[i] =
-      aligned.pvPerGw[i] * params.pvGw +
-      aligned.windOnPerGw[i] * params.windOnGw +
-      aligned.windOffPerGw[i] * params.windOffGw +
-      aligned.bioPerGw[i] * params.biomassGw +
-      aligned.hydroPerGw[i] * params.hydroGw +
-      aligned.otherEeMwh[i];
-    rawLoadSumMwh += aligned.baseLoadMwh[i];
+    ee[i] =
+      a.pvPerGw[i] * p.pvGw +
+      a.windOnPerGw[i] * p.windOnGw +
+      a.windOffPerGw[i] * p.windOffGw +
+      a.bioPerGw[i] * p.biomassGw +
+      a.hydroPerGw[i] * p.hydroGw +
+      a.otherEeMwh[i];
+    rawLoad += a.baseLoadMwh[i];
   }
 
-  const targetSliceMwh = (params.demandTwh * 1_000_000) / scaleToFullYear;
-  const secShare = Math.max(0, Math.min(0.65, params.sectorCouplingSharePct / 100));
-  const classicScale = rawLoadSumMwh > 0 ? (targetSliceMwh * (1 - secShare)) / rawLoadSumMwh : 1;
-  const sectorTargetMwh = targetSliceMwh * secShare;
-
-  const secWeights = new Float64Array(n);
-  let secWeightSum = 0;
+  // Lastprofil + Sektorkopplung + DSM mit variabler Verschiebedauer & Rebound-Faktor
+  const target = (p.demandTwh * 1e6) / scale;
+  const sec = Math.max(0, Math.min(0.65, p.sectorCouplingSharePct / 100));
+  const classicScale = rawLoad > 0 ? (target * (1 - sec)) / rawLoad : 1;
+  const w = new Float64Array(n);
+  let wSum = 0;
   for (let i = 0; i < n; i += 1) {
-    const d = new Date(aligned.starts[i]);
+    const d = new Date(a.starts[i]);
     const hr = d.getUTCHours() + d.getUTCMinutes() / 60;
-    const w = (1.0 + 0.55 * Math.cos(((d.getUTCMonth() - 0.5) / 12) * Math.PI * 2)) * (1.0 + 0.45 * Math.exp(-Math.pow((hr - 18.5) / 2.8, 2)));
-    secWeights[i] = w;
-    secWeightSum += w;
+    w[i] = (1 + 0.55 * Math.cos(((d.getUTCMonth() - 0.5) / 12) * Math.PI * 2)) * (1 + 0.45 * Math.exp(-Math.pow((hr - 18.5) / 2.8, 2)));
+    wSum += w[i];
   }
 
-  const demandBeforeDsm = new Float64Array(n);
-  const flexPoolArr = new Float64Array(n);
-  const dsmFrac = Math.max(0, Math.min(0.9, params.dsmSharePct / 100));
-
+  const dsmFrac = Math.max(0, Math.min(0.9, p.dsmSharePct / 100));
+  const fixed = new Float64Array(n);
+  const flex = new Float64Array(n);
   for (let i = 0; i < n; i += 1) {
-    const sec = secWeightSum > 0 ? (secWeights[i] / secWeightSum) * sectorTargetMwh : 0;
-    demandBeforeDsm[i] = aligned.baseLoadMwh[i] * classicScale + sec * (1 - dsmFrac);
-    flexPoolArr[i] = sec * dsmFrac;
+    const s = wSum > 0 ? (w[i] / wSum) * target * sec : 0;
+    fixed[i] = a.baseLoadMwh[i] * classicScale + s * (1 - dsmFrac);
+    flex[i] = s * dsmFrac;
   }
 
-  const demandArr = new Float64Array(n);
-  const resBeforeFlex = new Float64Array(n);
-  for (let start = 0; start < n; start += 96) {
-    const end = Math.min(n, start + 96);
-    const len = end - start;
-    let dayFlex = 0;
+  const demand = new Float64Array(n);
+  const resBefore = new Float64Array(n);
+  const blockQuarters = Math.max(4, Math.round(p.dsmWindowHours * 4));
+
+  for (let s0 = 0; s0 < n; s0 += blockQuarters) {
+    const s1 = Math.min(n, s0 + blockQuarters);
+    let blockFlex = 0;
     let minR = Infinity;
     let maxR = -Infinity;
-    for (let i = start; i < end; i += 1) {
-      resBeforeFlex[i] = demandBeforeDsm[i] + flexPoolArr[i] - eeRawArr[i];
-      demandArr[i] = demandBeforeDsm[i];
-      dayFlex += flexPoolArr[i];
-      const r = demandBeforeDsm[i] - eeRawArr[i];
+    for (let i = s0; i < s1; i += 1) {
+      resBefore[i] = fixed[i] + flex[i] - ee[i];
+      demand[i] = fixed[i];
+      blockFlex += flex[i];
+      const r = fixed[i] - ee[i];
       if (r < minR) minR = r;
       if (r > maxR) maxR = r;
     }
-    if (dayFlex > 0 && len > 0) {
+    if (blockFlex > 0) {
+      const shiftedTotal = blockFlex * p.dsmReboundFactor;
       const span = Math.max(1, maxR - minR);
-      let attrSum = 0;
+      const len = s1 - s0;
       const attr = new Float64Array(len);
+      let aSum = 0;
       for (let k = 0; k < len; k += 1) {
-        const s = Math.pow(1.05 - (demandBeforeDsm[start + k] - eeRawArr[start + k] - minR) / span, 2.6);
-        attr[k] = s;
-        attrSum += s;
+        attr[k] = Math.pow(1.05 - (fixed[s0 + k] - ee[s0 + k] - minR) / span, 2.6);
+        aSum += attr[k];
       }
       for (let k = 0; k < len; k += 1) {
-        demandArr[start + k] += attrSum > 0 ? (attr[k] / attrSum) * dayFlex : dayFlex / len;
+        demand[s0 + k] += aSum > 0 ? (attr[k] / aSum) * shiftedTotal : shiftedTotal / len;
       }
     }
   }
 
-  const batMaxMwh = params.batteryCapGwh * 1000;
-  const batStepMaxMwh = params.batteryPowerGw * 250;
-  const etaOneWay = Math.sqrt(0.92);
-  const elecStepMaxMwh = params.electrolyzerGw * 250;
+  // Formel 3.2 & 3.3: Kurzzeitspeicher (Batterie + PHS) & H2-Langzeitspeicher
+  const batMaxMwh = p.batteryCapGwh * 1000;
+  const batMinSocMwh = batMaxMwh * (p.batteryMinSocPct / 100);
+  const batStepMax = p.batteryPowerGw * 1000 * dt;
+  const etaBat = batMix.etaOneWay;
+  let batSoc = Math.max(batMinSocMwh, batMaxMwh * (p.batteryInitSocPct / 100));
 
-  let batSocMwh = batMaxMwh * 0.5;
-  let h2StorageMwh = 0;
-  const resAfterFlex = new Float64Array(n);
-  const batterySocPct = new Float64Array(n);
+  const phsMaxMwh = p.phsCapGwh * 1000;
+  const phsStepMax = p.phsPowerGw * 1000 * dt;
+  const etaPhs = Math.sqrt(phsTech.efficiency ?? 0.75);
+  let phsSoc = phsMaxMwh * 0.5;
 
-  let grossEeMwh = 0;
-  let curtailedMwh = 0;
-  let batDischargedMwh = 0;
-  let h2ProducedMwh = 0;
-  let h2ReconvertedMwh = 0;
-  let fossilBackupMwh = 0;
+  const h2MaxMwh = p.h2CapTwh * 1e6;
+  const ptgStepMax = p.electrolyzerGw * 1000 * dt;
+  const gudStepMax = p.h2ReconversionGw * 1000 * dt;
+  const etaPtg = ptgTech.efficiency ?? 0.5874;
+  const etaGud = gudTech.efficiency ?? 0.57;
+  let h2Soc = h2MaxMwh * (p.h2InitSocPct / 100);
+
+  const resAfter = new Float64Array(n);
+  const batPct = new Float64Array(n);
+  const h2Pct = new Float64Array(n);
+
+  let grossEe = 0;
+  let curt = 0;
+  let batDischarged = 0;
+  let phsDischarged = 0;
+  let ptgElecIn = 0;
+  let h2Produced = 0;
+  let gudElecOut = 0;
+  let unservedDeficit = 0;
+
   let peakBackupMw = 0;
-  let peakSurplusMw = 0;
+  let peakBackupIdx = 0;
+  let curConsec = 0;
+  let maxConsec = 0;
 
   for (let i = 0; i < n; i += 1) {
-    grossEeMwh += eeRawArr[i];
-    const residual = demandArr[i] - eeRawArr[i];
-    if (residual < 0) {
-      let surplus = -residual;
-      if (batMaxMwh > 0 && batStepMaxMwh > 0) {
-        const ch = Math.min(surplus, batStepMaxMwh, (batMaxMwh - batSocMwh) / etaOneWay);
-        batSocMwh += ch * etaOneWay;
-        surplus -= ch;
+    grossEe += ee[i];
+    const r = demand[i] - ee[i];
+
+    if (r < 0) {
+      curConsec = 0;
+      let sur = -r;
+
+      // 1. Batterie laden
+      if (batMaxMwh > 0 && batStepMax > 0) {
+        const ch = Math.min(sur, batStepMax, Math.max(0, batMaxMwh - batSoc) / etaBat);
+        batSoc += ch * etaBat;
+        sur -= ch;
       }
-      if (elecStepMaxMwh > 0 && surplus > 0) {
-        const toE = Math.min(surplus, elecStepMaxMwh);
-        h2StorageMwh += toE * 0.68;
-        h2ProducedMwh += toE * 0.68;
-        surplus -= toE;
+      // 2. Optional PHS laden
+      if (phsMaxMwh > 0 && phsStepMax > 0 && sur > 0) {
+        const chP = Math.min(sur, phsStepMax, Math.max(0, phsMaxMwh - phsSoc) / etaPhs);
+        phsSoc += chP * etaPhs;
+        sur -= chP;
       }
-      curtailedMwh += surplus;
-      resAfterFlex[i] = -surplus;
-      if (surplus * 4 > peakSurplusMw) peakSurplusMw = surplus * 4;
-    } else if (residual > 0) {
-      let deficit = residual;
-      if (batMaxMwh > 0 && batStepMaxMwh > 0 && batSocMwh > 0) {
-        const dis = Math.min(deficit, batStepMaxMwh, batSocMwh * etaOneWay);
-        batSocMwh -= dis / etaOneWay;
-        batDischargedMwh += dis;
-        deficit -= dis;
+      // 3. Elektrolyse (gedeckelt durch h2MaxMwh)
+      if (ptgStepMax > 0 && h2MaxMwh > 0 && sur > 0) {
+        const chH2 = Math.min(sur, ptgStepMax, Math.max(0, h2MaxMwh - h2Soc) / etaPtg);
+        h2Soc += chH2 * etaPtg;
+        ptgElecIn += chH2;
+        h2Produced += chH2 * etaPtg;
+        sur -= chH2;
       }
-      if (deficit > 0 && h2StorageMwh > 0) {
-        const fromH2 = Math.min(deficit, h2StorageMwh * 0.56);
-        h2StorageMwh -= fromH2 / 0.56;
-        h2ReconvertedMwh += fromH2;
-        deficit -= fromH2;
+
+      curt += sur;
+      resAfter[i] = -sur;
+    } else if (r > 0) {
+      let def = r;
+
+      // 1. Batterie entladen (unter Beachtung von batteryMinSocPct / DoD-Schutz!)
+      if (batMaxMwh > 0 && batStepMax > 0 && batSoc > batMinSocMwh) {
+        const dis = Math.min(def, batStepMax, (batSoc - batMinSocMwh) * etaBat);
+        batSoc -= dis / etaBat;
+        batDischarged += dis;
+        def -= dis;
       }
-      fossilBackupMwh += deficit;
-      resAfterFlex[i] = deficit;
-      if (deficit * 4 > peakBackupMw) peakBackupMw = deficit * 4;
+      // 2. Optional PHS entladen
+      if (phsMaxMwh > 0 && phsStepMax > 0 && phsSoc > 0 && def > 0) {
+        const disP = Math.min(def, phsStepMax, phsSoc * etaPhs);
+        phsSoc -= disP / etaPhs;
+        phsDischarged += disP;
+        def -= disP;
+      }
+      // 3. H2-Rueckverstromung (GuD/CCGT, gedeckelt durch h2ReconversionGw & SoC_H2)
+      if (gudStepMax > 0 && h2Soc > 0 && def > 0) {
+        const disH2 = Math.min(def, gudStepMax, h2Soc * etaGud);
+        h2Soc -= disH2 / etaGud;
+        gudElecOut += disH2;
+        def -= disH2;
+      }
+
+      resAfter[i] = def;
+      unservedDeficit += def;
+
+      if (def > 0.01) {
+        curConsec += 1;
+        if (curConsec > maxConsec) maxConsec = curConsec;
+      } else {
+        curConsec = 0;
+      }
+
+      const defMw = def / dt;
+      if (defMw > peakBackupMw) {
+        peakBackupMw = defMw;
+        peakBackupIdx = i;
+      }
+    } else {
+      curConsec = 0;
+      resAfter[i] = 0;
     }
-    batterySocPct[i] = batMaxMwh > 0 ? (batSocMwh / batMaxMwh) * 100 : 0;
+
+    batPct[i] = batMaxMwh > 0 ? (batSoc / batMaxMwh) * 100 : 0;
+    h2Pct[i] = h2MaxMwh > 0 ? (h2Soc / h2MaxMwh) * 100 : 0;
   }
 
-  const winLen = Math.min(n, 672);
-  let winSum = 0;
-  for (let i = 0; i < winLen; i += 1) winSum += resAfterFlex[i];
-  let maxWin = winSum;
-  let minWin = winSum;
-  let dunkelflauteStartIdx = 0;
-  let surplusWeekStartIdx = 0;
-  for (let i = winLen; i < n; i += 1) {
-    winSum += resAfterFlex[i] - resAfterFlex[i - winLen];
-    if (winSum > maxWin) {
-      maxWin = winSum;
-      dunkelflauteStartIdx = i - winLen + 1;
+  // Kritischstes 7-Tage-Energiedefizit (672 Viertelstunden)
+  const win = Math.min(n, 672);
+  let sum = 0;
+  for (let i = 0; i < win; i += 1) sum += Math.max(0, resAfter[i]);
+  let max7dMwh = sum;
+  let dfIdx = 0;
+
+  let surSum = 0;
+  for (let i = 0; i < win; i += 1) surSum += resAfter[i];
+  let minSur = surSum;
+  let surIdx = 0;
+
+  for (let i = win; i < n; i += 1) {
+    sum += Math.max(0, resAfter[i]) - Math.max(0, resAfter[i - win]);
+    if (sum > max7dMwh) {
+      max7dMwh = sum;
+      dfIdx = i - win + 1;
     }
-    if (winSum < minWin) {
-      minWin = winSum;
-      surplusWeekStartIdx = i - winLen + 1;
+    surSum += resAfter[i] - resAfter[i - win];
+    if (surSum < minSur) {
+      minSur = surSum;
+      surIdx = i - win + 1;
     }
   }
 
-  let totalDemandMwh = 0;
-  for (let i = 0; i < n; i += 1) totalDemandMwh += demandArr[i];
-  const usableEeSharePct = totalDemandMwh > 0 ? (Math.max(0, totalDemandMwh - fossilBackupMwh) / totalDemandMwh) * 100 : 0;
-  const fossilBackupTwh = (fossilBackupMwh * scaleToFullYear) / 1_000_000;
-  const emFactor = params.year >= 2045 ? 0 : 380;
+  // Formel 3.5: Wirtschaftlichkeit (CAPEX + OPEX ueber Annuitaetenfaktor ANF)
+  const batPkW = p.batteryPowerGw * 1e6;
+  const batEkWh = p.batteryCapGwh * 1e6;
+  const batCapex =
+    batPkW * batMix.invPowerEurKw * annuityFactor(p.waccPct, batMix.lifetimePowerY) +
+    batEkWh * batMix.invEnergyEurKwh * annuityFactor(p.waccPct, batMix.lifetimeEnergyY);
+  const batOpex =
+    batPkW * batMix.invPowerEurKw * (batMix.fomPct / 100) + batDischarged * scale * batMix.vomEurMwh;
+
+  const phsPkW = p.phsPowerGw * 1e6;
+  const phsInv = phsTech.investment ?? 2888.53;
+  const phsCapex = phsPkW * phsInv * annuityFactor(p.waccPct, phsTech.lifetime ?? 80);
+  const phsOpex = phsPkW * phsInv * ((phsTech.FOM ?? 1.0) / 100) + phsDischarged * scale * (phsTech.VOM ?? 0);
+
+  const ptgPkW = p.electrolyzerGw * 1e6;
+  const ptgInv = ptgTech.investment ?? 1650;
+  const ptgCapex = ptgPkW * ptgInv * annuityFactor(p.waccPct, ptgTech.lifetime ?? 25);
+  const ptgOpex = ptgPkW * ptgInv * ((ptgTech.FOM ?? 3.5) / 100) + ptgElecIn * scale * (ptgTech.VOM ?? 0);
+
+  const cavEkWh = p.h2CapTwh * 1e9;
+  const cavInv = cavTech.investment ?? 2.8;
+  const cavCapex = cavEkWh * cavInv * annuityFactor(p.waccPct, cavTech.lifetime ?? 100);
+  const cavOpex = cavEkWh * cavInv * ((cavTech.FOM ?? 0) / 100) + h2Produced * scale * (cavTech.VOM ?? 0);
+
+  const gudPkW = p.h2ReconversionGw * 1e6;
+  const gudInv = gudTech.investment ?? 1050;
+  const gudCapex = gudPkW * gudInv * annuityFactor(p.waccPct, gudTech.lifetime ?? 25);
+  const gudOpex = gudPkW * gudInv * ((gudTech.FOM ?? 3.2) / 100) + gudElecOut * scale * (gudTech.VOM ?? 5.5);
+
+  const capexAnnualEur = batCapex + phsCapex + ptgCapex + cavCapex + gudCapex;
+  const opexAnnualEur = batOpex + phsOpex + ptgOpex + cavOpex + gudOpex;
+
+  let totalDemand = 0;
+  for (let i = 0; i < n; i += 1) totalDemand += demand[i];
+  const unservedTwh = (unservedDeficit * scale) / 1e6;
 
   return {
     count: n,
-    scaleToFullYear,
-    demandArr,
-    eeRawArr,
-    resBeforeFlex,
-    resAfterFlex,
-    batterySocPct,
-    totalDemandTwh: (totalDemandMwh * scaleToFullYear) / 1_000_000,
-    grossEeTwh: (grossEeMwh * scaleToFullYear) / 1_000_000,
-    curtailedTwh: (curtailedMwh * scaleToFullYear) / 1_000_000,
-    curtailedPct: grossEeMwh > 0 ? (curtailedMwh / grossEeMwh) * 100 : 0,
-    batteryDischargedTwh: (batDischargedMwh * scaleToFullYear) / 1_000_000,
-    h2ProducedTwh: (h2ProducedMwh * scaleToFullYear) / 1_000_000,
-    h2ReconvertedTwh: (h2ReconvertedMwh * scaleToFullYear) / 1_000_000,
-    fossilBackupTwh,
-    usableEeSharePct,
+    demandArr: demand,
+    eeRawArr: ee,
+    resBeforeFlex: resBefore,
+    resAfterFlex: resAfter,
+    batterySocPct: batPct,
+    h2SocPct: h2Pct,
+    totalDemandTwh: (totalDemand * scale) / 1e6,
+    grossEeTwh: (grossEe * scale) / 1e6,
+    curtailedTwh: (curt * scale) / 1e6,
+    curtailedPct: grossEe > 0 ? (curt / grossEe) * 100 : 0,
+    batteryDischargedTwh: (batDischarged * scale) / 1e6,
+    phsDischargedTwh: (phsDischarged * scale) / 1e6,
+    h2ProducedTwh: (h2Produced * scale) / 1e6,
+    h2ReconvertedTwh: (gudElecOut * scale) / 1e6,
+    unservedDeficitTwh: unservedTwh,
+    usableEeSharePct: totalDemand > 0 ? (Math.max(0, totalDemand - unservedDeficit) / totalDemand) * 100 : 0,
     peakBackupGw: peakBackupMw / 1000,
-    peakSurplusGw: peakSurplusMw / 1000,
-    co2MioTons: (fossilBackupTwh * emFactor) / 1000,
-    dunkelflauteStartIdx,
-    surplusWeekStartIdx,
+    peakBackupIdx,
+    peakBackupTimestampMs: a.starts[peakBackupIdx] ?? a.starts[0],
+    max7dDeficitTwh: max7dMwh / 1e6,
+    maxConsecutiveDeficitHours: maxConsec * dt,
+    dunkelflauteStartIdx: dfIdx,
+    surplusWeekStartIdx: surIdx,
+    co2MioTons: (unservedTwh * (p.targetYear >= 2045 ? 0 : 380)) / 1000,
+    batteryMix: batMix,
+    costs: {
+      batteryAnnualMioEur: (batCapex + batOpex) / 1e6,
+      phsAnnualMioEur: (phsCapex + phsOpex) / 1e6,
+      electrolysisAnnualMioEur: (ptgCapex + ptgOpex) / 1e6,
+      h2CavernAnnualMioEur: (cavCapex + cavOpex) / 1e6,
+      h2GuDAnnualMioEur: (gudCapex + gudOpex) / 1e6,
+      capexAnnualBnEur: capexAnnualEur / 1e9,
+      opexAnnualBnEur: opexAnnualEur / 1e9,
+      totalStorageAnnualBnEur: (capexAnnualEur + opexAnnualEur) / 1e9,
+    },
   };
 }
