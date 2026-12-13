@@ -1,38 +1,41 @@
-# Blaubeerkuchen — Energiesystem- & Szenariosimulation (2030 / 2045)
+# Blaubeerkuchen — Energiesystem- & Szenariosimulation (2025–2050)
 
-Vollständig lokal ausführbare Desktop-Plattform zur Simulation und Bewertung der deutschen Klimaziele im Stromsektor (**80 % EE bis 2030**, **Klimaneutralität 2045**) in **15-Minuten-Auflösung** auf Basis von SMARD-Marktdaten, Leitstudien und PyPSA-Kostendaten.
+Vollständig lokal ausführbare Desktop-Plattform zur deterministischen Simulation und Bewertung der deutschen Klimaziele im Stromsektor (**80 % EE bis 2030**, **Klimaneutralität 2045**) in **15-Minuten-Auflösung** auf Basis historischer SMARD-Marktdaten, Leitstudien und PyPSA-Speicherkostendaten.
 
 ## Module
 
-- **Szenario-Studio** — Zentraler Parameter-Hub inkl. Bewertung im Magischen Dreieck
+- **Szenario-Studio** — Zentraler Parameter-Hub für Verbrauch, Erzeugung, gekoppelten Groß-/Heimspeicher-Mix (inkl. CSV-Rückschreibung), Kurz-/Langzeitspeicher, DSM & WACC sowie energetische Jahresbilanz und CSV-Speicherkosten
 - **Anteil EE (Ist-Analyse)** — Auswertung historischer SMARD-Zeitreihen (2020–2026) mit Flächendarstellung, Glättung, Histogramm und Export
-- **Erzeugung** — Skalierung von 10 Wetterjahren (2016–2025) auf Szenario- und Studienziele (`studienziele.csv`, konstante Bio-/Wasser-Basis 2025)
-- **Netzlastmodell** — 15-Min-Verbrauchsprojektion (Basis 2025), Spitzenlast-Fokus und Szenariovergleich
-- **Speicher & Dunkelflaute** — Jahresdauerlinie (RLDC) und PyPSA-Annuitätenkosten
-- **Data Lineage** — Interaktiver Abhängigkeitsgraph von `01-raw` über Parquet/DuckDB bis zu allen Modulen
-- **Blueberry-AI (Rechtes Seitenpanel, `Strg+K`)** — Lokal eingebetteter KI-Assistent (`Qwen 2.5` via `llama.cpp`) mit deterministischem Ontology-Tool-Calling, Zahlen-Verifikation und Closed-Loop-Szenario-Optimierer
+- **Erzeugung** — Skalierung von 10 Wetterjahren (2016–2025) auf Szenario- und Studienziele (`studienziele.csv`, konstante Bio-/Wasser-Basis 2025) inkl. CSV-Export
+- **Netzlastmodell** — 15-Min-Verbrauchsprojektion (`01_Netzlast.csv`), Spitzenlast-Fokus und Szenariovergleich
+- **Speicher & Dunkelflaute** — Chronologische Kaskadensimulation (Water-Filling-DSM, Batterie, PHS, Elektrolyse/H₂-Kaverne, CCGT), Jahresdauerlinie (RLDC), PyPSA-Speicherkosten und CSV-Inspektor
+- **Data Lineage** — Interaktiver Abhängigkeitsgraph von `01-raw` über Parquet/DuckDB bis zu allen Berechnungsmodulen
 
 ## Tech Stack
 
 | Layer | Tech |
 |---|---|
-| Desktop & UI | Electron, React 18, TypeScript, Vite (`electron-vite`), Blueprint.js, D3 & HTML5 Canvas |
+| Desktop & UI | Electron, React 18, TypeScript, Vite (`electron-vite`), Blueprint.js, D3 & HTML5 Dual-Canvas |
 | Backend Sidecar | Python, FastAPI, Uvicorn |
 | Data & Compute | DuckDB, Polars, NumPy, Apache Parquet |
-| Local AI Sidecar | `llama.cpp` (`llama-server`), Qwen 2.5 (GGUF, 4-Bit), Ontology Tool-Calling & Solver |
 | Packaging | Electron-Builder & PyInstaller (Standalone Windows `.exe` & NSIS Setup-Installer) |
 
 ## Projektstruktur
 
 ```text
 blaubeersoftware/
-├── apps/desktop-cockpit/       # Electron (Python- & LLM-Sidecar) + React/TypeScript UI
-├── services/simulation-engine/ # FastAPI, Polars-Ingest, DuckDB, Simulation, Ontology & AI-Agent
-│   └── tests/                  # Automatisierte 100-Szenarien-Evaluationssuite
-├── llm-runtime/                # Portabler llama-server + lokales GGUF-Sprachmodell (gitignored)
+├── apps/desktop-cockpit/       # Electron (Python-Sidecar) + React/TypeScript Frontend
+├── services/simulation-engine/ # FastAPI, Polars-Ingest, DuckDB & Simulationsmodelle
 └── workspace-data/
-    ├── 01-raw/                 # SMARD-CSVs, 01_Netzlast.csv, studienziele.csv, PyPSA costs_*.csv
-    ├── 02-processed/           # Komprimierte 15-Min-Parquet-Zeitreihen
+    ├── 01-raw/                 # SMARD-CSVs, 01_Netzlast.csv, studienziele.csv, costs_*.csv
+    ├── 02-processed/           # Komprimierte 15-Min-Parquet-Zeitreihen & blaubeer.duckdb
     ├── 04-scenarios/           # Gespeicherte Szenario-Snapshots (JSON)
-    └── 05-exports/             # Generierte CSV-Exporte
+    └── 05-exports/             # Exportierte Ergebnis- und Kosten-CSVs
+```
+
+## Quickstart
+
+```powershell
+npm run dev     # Entwicklungsmodus starten
+npm run build   # Python-Engine + Windows-Installer (.exe) komplett bauen
 ```
