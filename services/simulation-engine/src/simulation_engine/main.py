@@ -1,18 +1,11 @@
-from simulation_engine.domain.storage_costs_service import (
-    UpdateBatteryMixRequest,
-    load_all_storage_cost_years,
-    update_battery_csv_mix,
-)
 import argparse
 from contextlib import asynccontextmanager
-import httpx
 import numpy as np
 import polars as pl
 import uvicorn
 from fastapi import FastAPI, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
 from simulation_engine.config import RAW_DIR, SMARD_PARQUET_PATH
 from simulation_engine.database.db_manager import get_db, init_database
 from simulation_engine.domain.generation_ms4 import (
@@ -29,8 +22,12 @@ from simulation_engine.domain.scenario_simulator import (
     list_all_scenarios,
     save_and_run_scenario,
 )
+from simulation_engine.domain.storage_costs_service import (
+    UpdateBatteryMixRequest,
+    load_all_storage_cost_years,
+    update_battery_csv_mix,
+)
 from simulation_engine.ingestion.smard_pipeline import run_smard_ingestion
-from simulation_engine.ontology.agent import ollama_status, run_agent
 
 REQUIRED_PARQUET_COLS = {"start_ms", "end_ms", "nuclear_filled", "generation_total_mwh", "consumption_mwh"}
 
@@ -71,7 +68,6 @@ def trigger_smard_ingest():
     return run_smard_ingestion()
 
 
-# --- 1. IST-ANALYSE ---
 @app.get("/ist-analyse/meta")
 def get_ist_analyse_meta(nuclear_zero_rule: bool = Query(default=True)):
     if not SMARD_PARQUET_PATH.exists():
@@ -120,7 +116,6 @@ def get_ist_analyse_binary(nuclear_zero_rule: bool = Query(default=True)):
     return Response(content=b"".join(chunks), media_type="application/octet-stream")
 
 
-# --- 2. ERZEUGUNG (MS4) ---
 @app.get("/ms4/scenarios")
 def get_ms4_scenarios():
     try:
@@ -157,7 +152,6 @@ def post_ms4_export(
     return export_ms4_outputs_to_csv(scenario_id, weather_year)
 
 
-# --- 3. NETZLASTMODELL ---
 @app.get("/netzlast/raw")
 def get_netzlast_raw_csv():
     if RAW_DIR.exists():
@@ -167,7 +161,6 @@ def get_netzlast_raw_csv():
     return Response(status_code=404, content="01_Netzlast.csv nicht in 01-raw gefunden")
 
 
-# --- 4. SZENARIO-STUDIO ---
 @app.get("/scenarios")
 def get_scenarios():
     return {"scenarios": list_all_scenarios()}
@@ -184,43 +177,6 @@ def remove_scenario(scenario_id: str):
     return {"status": "deleted"}
 
 
-# --- 5. DATA LINEAGE ---
-@app.get("/platform/lineage")
-def get_platform_lineage():
-    return build_live_lineage_graph()
-
-
-# --- 6. LOKALER KI-ASSISTENT ---
-class AgentRequest(BaseModel):
-    question: str
-    history: list[dict] = []
-    think: bool = False
-    module_context: str = ""
-    mode: str = "beratung"
-
-
-@app.get("/agent/status")
-def get_agent_status():
-    return ollama_status()
-
-
-@app.post("/agent/chat")
-def post_agent_chat(req: AgentRequest):
-    try:
-        return run_agent(
-            req.question,
-            req.history,
-            req.think,
-            module_context=req.module_context,
-            mode=req.mode,
-        )
-    except httpx.ConnectError:
-        return {"error": "Sprachmodell nicht erreichbar. Läuft Ollama bzw. der gebündelte llama-server?"}
-    except httpx.ReadTimeout:
-        return {"error": "Das Sprachmodell hat zu lange gebraucht. Probiere qwen3:4b oder deaktiviere den Denkmodus."}
-    except Exception as exc:
-        return {"error": str(exc)}
-
 @app.get("/storage-costs")
 def get_storage_costs():
     return load_all_storage_cost_years()
@@ -229,6 +185,12 @@ def get_storage_costs():
 @app.post("/storage-costs/update-csv")
 def post_update_storage_csv(req: UpdateBatteryMixRequest):
     return update_battery_csv_mix(req.year, req.utility_share_pct)
+
+
+@app.get("/platform/lineage")
+def get_platform_lineage():
+    return build_live_lineage_graph()
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

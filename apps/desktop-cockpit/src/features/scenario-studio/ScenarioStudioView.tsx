@@ -1,11 +1,11 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { FONT } from "../baseline-analysis/smardDataModel";
 import {
+  annuityFactor,
   computeBatteryMix,
   fetchStorageCostCatalog,
   snapToCostYear,
   type StorageCostCatalog,
-  type YearCostRecord,
 } from "../dunkelflaute/dunkelflauteModel";
 
 export type ScenarioParams = {
@@ -60,7 +60,7 @@ export type ScenarioResult = {
   total_cost_bn: number;
   cost_eur_per_mwh: number;
   generation_split_twh: { pv: number; wind_onshore: number; wind_offshore: number; bio_hydro: number };
-  triangle_scores: { climate: number; security: number; economy: number };
+  triangle_scores?: { climate: number; security: number; economy: number };
 };
 
 export type ScenarioRecord = {
@@ -84,24 +84,11 @@ type Props = {
   onScenarioDeleted: (deletedId: string) => void;
 };
 
-const FALLBACK_COST_REC: YearCostRecord = {
-  year: 2030,
-  csvFile: null,
-  defaultUtilitySharePct: 45.0,
-  technologies: {
-    "utility battery": { investment_power: 195.0, investment_energy: 172.0, FOM: 0.2512, VOM: 0.0, efficiency: 0.96, lifetime_power: 10.0, lifetime_energy: 24.0 },
-    "home battery": { investment_power: 320.42, investment_energy: 285.91, FOM: 0.2512, VOM: 0.0, efficiency: 0.96, lifetime_power: 10.0, lifetime_energy: 24.0 },
-    electrolysis: {},
-    "hydrogen storage underground": {},
-    hydrogen_reconversion_CCGT: {},
-    PHS: {},
-  },
-};
-
 const CARD: CSSProperties = { background: "#ffffff", border: "1px solid #e2e8f0", borderRadius: 10, padding: "10px 14px" };
 const BTN: CSSProperties = { padding: "5px 10px", fontSize: 12, borderRadius: 6, border: "1px solid #cbd5e1", background: "#fff", cursor: "pointer", fontWeight: 600, fontFamily: FONT };
 const fmt1 = (v: number) => v.toLocaleString("de-DE", { maximumFractionDigits: 1 });
 const fmt2 = (v: number) => v.toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const fmt0 = (v: number) => v.toLocaleString("de-DE", { maximumFractionDigits: 0 });
 const num = (v: number | undefined, fb: number) => (typeof v === "number" && Number.isFinite(v) ? v : fb);
 
 function SliderRow({
@@ -115,33 +102,16 @@ function SliderRow({
         <span>{label}</span>
         <strong style={{ color: "#0f172a" }}>{value.toLocaleString("de-DE", { maximumFractionDigits: 2 })} {unit}</strong>
       </div>
-      <input type="range" min={min} max={max} step={step} value={value} onChange={(e) => onChange(Number(e.target.value))}
-        style={{ width: "100%", height: 14, margin: 0, accentColor: "#2563eb", cursor: "pointer" }} />
+      <input
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        onChange={(e) => onChange(Number(e.target.value))}
+        style={{ width: "100%", height: 14, margin: 0, accentColor: "#2563eb", cursor: "pointer" }}
+      />
     </div>
-  );
-}
-
-function MagicalTriangleRadar({ scores }: { scores: { climate: number; security: number; economy: number } }) {
-  const cx = 130;
-  const cy = 118;
-  const rMax = 80;
-  const pt = (deg: number, pct: number) => {
-    const rad = ((deg - 90) * Math.PI) / 180;
-    const r = (Math.max(0, Math.min(100, pct)) / 100) * rMax;
-    return String(cx + r * Math.cos(rad)) + "," + String(cy + r * Math.sin(rad));
-  };
-  return (
-    <svg viewBox="0 0 260 215" style={{ width: "100%", maxHeight: 195 }}>
-      {[33, 66, 100].map((lvl) => (
-        <polygon key={lvl} points={[pt(0, lvl), pt(120, lvl), pt(240, lvl)].join(" ")} fill="none" stroke="#e2e8f0" />
-      ))}
-      <polygon points={[pt(0, 80), pt(120, 95), pt(240, 75)].join(" ")} fill="none" stroke="#94a3b8" strokeDasharray="4 3" strokeWidth={1.5} />
-      <polygon points={[pt(0, scores.climate), pt(120, scores.security), pt(240, scores.economy)].join(" ")}
-        fill="rgba(37, 99, 235, 0.22)" stroke="#2563eb" strokeWidth={2.4} />
-      <text x={cx} y={20} textAnchor="middle" fontSize={11} fontWeight={700} fill="#166534">Klimaziele ({scores.climate})</text>
-      <text x={248} y={190} textAnchor="end" fontSize={11} fontWeight={700} fill="#0369a1">Versorgung ({scores.security})</text>
-      <text x={12} y={190} textAnchor="start" fontSize={11} fontWeight={700} fill="#7c3aed">Wirtschaft ({scores.economy})</text>
-    </svg>
   );
 }
 
@@ -157,19 +127,25 @@ export default function ScenarioStudioView({
   const [draft, setDraft] = useState<ScenarioParams | null>(activeRecord ? activeRecord.params : null);
   const [liveResult, setLiveResult] = useState<ScenarioResult | null>(activeRecord ? activeRecord.result : null);
   const [studyTargets, setStudyTargets] = useState<StudyTargetPkg[]>([]);
+  const [weatherYears, setWeatherYears] = useState<number[]>([2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025]);
   const [costCatalog, setCostCatalog] = useState<StorageCostCatalog | null>(null);
+  const [costError, setCostError] = useState<string>("");
   const [csvNote, setCsvNote] = useState<string>("");
   const [isDirty, setIsDirty] = useState(false);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    fetch(engineUrl + "/ms4/scenarios")
+    fetch(engineUrl + "/ms4/evaluate?scenario_id=mittel_2030")
       .then((r) => r.json())
-      .then((d) => setStudyTargets(d.scenarios || []))
-      .catch(() => setStudyTargets([]));
+      .then((d) => {
+        if (d.scenarios) setStudyTargets(d.scenarios);
+        if (d.available_weather_years?.length) setWeatherYears(d.available_weather_years);
+      })
+      .catch(() => {});
+
     fetchStorageCostCatalog(engineUrl)
       .then((cat) => setCostCatalog(cat))
-      .catch(() => setCostCatalog(null));
+      .catch((err) => setCostError(String(err)));
   }, [engineUrl]);
 
   useEffect(() => {
@@ -180,19 +156,24 @@ export default function ScenarioStudioView({
     }
   }, [activeRecord?.params.scenario_id, activeRecord]);
 
-  if (!draft || !liveResult) {
-    return <div style={{ padding: 24 }}>Lade Szenarien aus DuckDB …</div>;
+  if (costError) {
+    return <div style={{ padding: 24, color: "#dc2626", fontWeight: 600 }}>Kostendatei-Fehler: {costError}</div>;
   }
+  if (!draft || !liveResult || !costCatalog) {
+    return <div style={{ padding: 24 }}>Lade Szenarien &amp; Original-Kostendateien (costs_*.csv) …</div>;
+  }
+
+  const availableCostYears = costCatalog.years;
+  const cYear = snapToCostYear(draft.target_year, availableCostYears);
+  const costRec = costCatalog.data[String(cYear)];
 
   const update = <K extends keyof ScenarioParams>(key: K, val: ScenarioParams[K]) => {
     setDraft((prev) => (prev ? { ...prev, [key]: val } : prev));
     setIsDirty(true);
   };
 
-  // Zieljahr-Wechsel laedt automatisch das hinterlegte Standard-Verhaeltnis aus costs_<Jahr>.csv!
   const handleTargetYearChange = (yr: number) => {
-    const cYear = snapToCostYear(yr);
-    const defaultUtil = costCatalog?.data[String(cYear)]?.defaultUtilitySharePct ?? (cYear >= 2045 ? 70.0 : 45.0);
+    const defaultUtil = costCatalog.data[String(yr)].defaultUtilitySharePct;
     setDraft((prev) =>
       prev
         ? {
@@ -219,9 +200,8 @@ export default function ScenarioStudioView({
   };
 
   const handleWriteMixToCsv = async () => {
-    const cYear = snapToCostYear(draft.target_year);
-    const utilPct = num(draft.utility_battery_share_pct, 45);
-    setCsvNote("Schreibe Batterie-Mix in costs_" + String(cYear) + "_software_speicher.csv …");
+    const utilPct = num(draft.utility_battery_share_pct, costRec.defaultUtilitySharePct);
+    setCsvNote("Schreibe Batterie-Mix in " + costRec.csvFile + " …");
     try {
       const res = await fetch(engineUrl + "/storage-costs/update-csv", {
         method: "POST",
@@ -230,6 +210,7 @@ export default function ScenarioStudioView({
       });
       const info = await res.json();
       if (info.status === "ok") {
+        setCostCatalog(await fetchStorageCostCatalog(engineUrl));
         setCsvNote("CSV aktualisiert: " + String(info.updated_in_raw || info.exported_to));
       }
     } catch (e) {
@@ -238,11 +219,15 @@ export default function ScenarioStudioView({
   };
 
   const applyStudyTarget = (pkg: StudyTargetPkg) => {
-    handleTargetYearChange(pkg.target_year);
+    const validYr = snapToCostYear(pkg.target_year, availableCostYears);
+    const defaultUtil = costCatalog.data[String(validYr)].defaultUtilitySharePct;
     setDraft((prev) =>
       prev
         ? {
             ...prev,
+            target_year: validYr,
+            utility_battery_share_pct: defaultUtil,
+            home_battery_share_pct: Math.round((100 - defaultUtil) * 10) / 10,
             pv_gw: Math.round(pkg.p_inst_neu_mw.pv / 1000),
             wind_onshore_gw: Math.round(pkg.p_inst_neu_mw.wind_onshore / 1000),
             wind_offshore_gw: Math.round(pkg.p_inst_neu_mw.wind_offshore / 1000),
@@ -260,9 +245,12 @@ export default function ScenarioStudioView({
   const handleSave = async () => {
     setSaving(true);
     try {
-      const payload: ScenarioParams = draft.is_preset
-        ? { ...draft, scenario_id: "custom-" + String(Date.now()).slice(-6), name: draft.name + " (Eigene Variante)", is_preset: false }
-        : draft;
+      const payload: ScenarioParams = {
+        ...(draft.is_preset
+          ? { ...draft, scenario_id: "custom-" + String(Date.now()).slice(-6), name: draft.name + " (Eigene Variante)", is_preset: false }
+          : draft),
+        target_year: cYear,
+      };
       const res = await fetch(engineUrl + "/scenarios/simulate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -284,15 +272,31 @@ export default function ScenarioStudioView({
     onScenarioDeleted(draft.scenario_id);
   };
 
-  const cYear = snapToCostYear(draft.target_year);
-  const costRec = costCatalog?.data[String(cYear)] ?? FALLBACK_COST_REC;
+  // Live-Berechnung der 5 vorhandenen Speicherkosten-Komponenten direkt aus costs_<Jahr>_software_speicher.csv
   const utilShare = num(draft.utility_battery_share_pct, costRec.defaultUtilitySharePct);
   const homeShare = num(draft.home_battery_share_pct, Math.round((100 - utilShare) * 10) / 10);
   const batMix = computeBatteryMix(costRec, utilShare);
+  const wacc = num(draft.wacc_pct, 6.0);
+  const phsT = costRec.technologies.PHS;
+  const ptgT = costRec.technologies.electrolysis;
+  const cavT = costRec.technologies["hydrogen storage underground"];
+  const gudT = costRec.technologies.hydrogen_reconversion_CCGT;
+
+  const batCostMio =
+    (draft.battery_power_gw * 1e6 * batMix.invPowerEurKw * (annuityFactor(wacc, batMix.lifetimePowerY) + batMix.fomPct / 100) +
+      draft.battery_gwh * 1e6 * batMix.invEnergyEurKwh * annuityFactor(wacc, batMix.lifetimeEnergyY)) / 1e6;
+  const phsCostMio =
+    (num(draft.phs_power_gw, 6.5) * 1e6 * phsT.investment * (annuityFactor(wacc, phsT.lifetime) + phsT.FOM / 100)) / 1e6;
+  const ptgCostMio =
+    (num(draft.electrolyzer_gw, draft.seasonal_power_gw) * 1e6 * ptgT.investment * (annuityFactor(wacc, ptgT.lifetime) + ptgT.FOM / 100)) / 1e6;
+  const cavCostMio =
+    (draft.seasonal_h2_twh * 1e9 * cavT.investment * (annuityFactor(wacc, cavT.lifetime) + cavT.FOM / 100)) / 1e6;
+  const gudCostMio =
+    (draft.reserve_gw * 1e6 * gudT.investment * (annuityFactor(wacc, gudT.lifetime) + gudT.FOM / 100)) / 1e6;
+  const liveStorageBn = (batCostMio + phsCostMio + ptgCostMio + cavCostMio + gudCostMio) / 1000;
 
   const estDemand = draft.base_demand_twh + draft.ev_millions * 2.6 + draft.heat_pumps_millions * 4.5 + draft.electrolysis_twh;
   const r = liveResult;
-  const isAi = draft.scenario_id.startsWith("ki-");
 
   return (
     <div style={{ padding: "12px 20px", height: "100%", boxSizing: "border-box", display: "flex", flexDirection: "column", gap: 10, fontFamily: FONT, color: "#0f172a", overflow: "hidden" }}>
@@ -309,7 +313,7 @@ export default function ScenarioStudioView({
             )}
             {scenarios.map((s) => (
               <option key={s.params.scenario_id} value={s.params.scenario_id}>
-                {s.params.is_preset ? "Vorlage: " : s.params.scenario_id.startsWith("ki-") ? "KI: " : "Eigenes: "}
+                {s.params.is_preset ? "Vorlage: " : "Szenario: "}
                 {s.params.name}
               </option>
             ))}
@@ -337,7 +341,7 @@ export default function ScenarioStudioView({
 
       <div style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: 10, flexShrink: 0 }}>
         <div style={{ ...CARD, background: r.ee_share_pct >= 80 ? "#f0fdf4" : "#eff6ff", borderColor: r.ee_share_pct >= 80 ? "#bbf7d0" : "#bfdbfe" }}>
-          <div style={{ fontSize: 11, color: "#475569" }}>EE-Anteil</div>
+          <div style={{ fontSize: 11, color: "#475569" }}>Nutzbarer EE-Anteil</div>
           <div style={{ fontSize: 20, fontWeight: 800, color: r.ee_share_pct >= 80 ? "#16a34a" : "#1d4ed8" }}>{fmt1(r.ee_share_pct)} %</div>
           <div style={{ fontSize: 11, color: "#64748b" }}>Abregelung {fmt1(r.curtailment_twh)} TWh</div>
         </div>
@@ -354,14 +358,14 @@ export default function ScenarioStudioView({
           <div style={{ fontSize: 11, color: "#64748b" }}>Entwurf: {fmt1(estDemand)} TWh</div>
         </div>
         <div style={CARD}>
-          <div style={{ fontSize: 11, color: "#475569" }}>Reserve-Einsatz</div>
-          <div style={{ fontSize: 20, fontWeight: 800, color: "#ea580c" }}>{fmt1(r.peak_backup_gw)} GW</div>
-          <div style={{ fontSize: 11, color: "#64748b" }}>{fmt1(r.backup_twh)} TWh im Jahr</div>
+          <div style={{ fontSize: 11, color: "#475569" }}>Ungedeckte Spitze</div>
+          <div style={{ fontSize: 20, fontWeight: 800, color: r.peak_backup_gw > 0 ? "#ea580c" : "#16a34a" }}>{fmt1(r.peak_backup_gw)} GW</div>
+          <div style={{ fontSize: 11, color: "#64748b" }}>{fmt1(r.backup_twh)} TWh Restdefizit</div>
         </div>
-        <div style={CARD}>
-          <div style={{ fontSize: 11, color: "#475569" }}>Gesamtkosten (CAPEX + OPEX)</div>
-          <div style={{ fontSize: 20, fontWeight: 800 }}>{fmt1(r.total_cost_bn)} Mrd. €</div>
-          <div style={{ fontSize: 11, color: "#64748b" }}>{fmt1(r.cost_eur_per_mwh)} €/MWh</div>
+        <div style={{ ...CARD, background: "#f5f3ff", borderColor: "#ddd6fe" }}>
+          <div style={{ fontSize: 11, color: "#6d28d9" }}>Speicherkosten ({cYear} CSV)</div>
+          <div style={{ fontSize: 20, fontWeight: 800, color: "#5b21b6" }}>{fmt2(liveStorageBn)} Mrd. €/a</div>
+          <div style={{ fontSize: 11, color: "#64748b" }}>Live aus {costRec.csvFile}</div>
         </div>
       </div>
 
@@ -370,21 +374,33 @@ export default function ScenarioStudioView({
           <div style={{ ...CARD, display: "grid", gridTemplateColumns: "2fr 1fr 1fr", gap: 10 }}>
             <label style={{ fontSize: 11.5, color: "#475569" }}>
               Name
-              <input type="text" value={draft.name} onChange={(e) => update("name", e.target.value)}
-                style={{ width: "100%", marginTop: 3, padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1", fontWeight: 600, boxSizing: "border-box" }} />
+              <input
+                type="text"
+                value={draft.name}
+                onChange={(e) => update("name", e.target.value)}
+                style={{ width: "100%", marginTop: 3, padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1", fontWeight: 600, boxSizing: "border-box" }}
+              />
             </label>
             <label style={{ fontSize: 11.5, color: "#475569" }}>
-              Zieljahr
-              <select value={draft.target_year} onChange={(e) => handleTargetYearChange(Number(e.target.value))}
-                style={{ width: "100%", marginTop: 3, padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}>
-                {[2025, 2030, 2035, 2040, 2045, 2050].map((y) => <option key={y} value={y}>{y}</option>)}
+              Zieljahr (Kosten-CSV)
+              <select
+                value={cYear}
+                onChange={(e) => handleTargetYearChange(Number(e.target.value))}
+                style={{ width: "100%", marginTop: 3, padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+              >
+                {availableCostYears.map((y) => (
+                  <option key={y} value={y}>{y} ({costCatalog.data[String(y)].csvFile})</option>
+                ))}
               </select>
             </label>
             <label style={{ fontSize: 11.5, color: "#475569" }}>
               Wetterjahr
-              <select value={draft.weather_year} onChange={(e) => update("weather_year", Number(e.target.value))}
-                style={{ width: "100%", marginTop: 3, padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}>
-                {[2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025].map((y) => <option key={y} value={y}>{y}</option>)}
+              <select
+                value={draft.weather_year}
+                onChange={(e) => update("weather_year", Number(e.target.value))}
+                style={{ width: "100%", marginTop: 3, padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
+              >
+                {weatherYears.map((y) => <option key={y} value={y}>{y}</option>)}
               </select>
             </label>
           </div>
@@ -401,31 +417,51 @@ export default function ScenarioStudioView({
             <div style={{ ...CARD, display: "flex", flexDirection: "column", gap: 6 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 4 }}>
                 <strong style={{ fontSize: 12.5 }}>2. Erneuerbare Energien</strong>
+                {studyTargets.length > 0 && (
+                  <select
+                    value=""
+                    onChange={(e) => {
+                      const found = studyTargets.find((st) => st.scenario_id === e.target.value);
+                      if (found) applyStudyTarget(found);
+                    }}
+                    style={{ padding: "2px 6px", fontSize: 11, borderRadius: 5, border: "1px solid #93c5fd", background: "#eff6ff", color: "#1d4ed8", fontWeight: 600 }}
+                  >
+                    <option value="" disabled>Werte aus studienziele.csv …</option>
+                    {studyTargets.map((st) => (
+                      <option key={st.scenario_id} value={st.scenario_id}>{st.name}</option>
+                    ))}
+                  </select>
+                )}
               </div>
               <SliderRow label="Photovoltaik" value={draft.pv_gw} min={80} max={500} step={1} unit="GW" onChange={(v) => update("pv_gw", v)} />
               <SliderRow label="Wind Onshore" value={draft.wind_onshore_gw} min={60} max={220} step={1} unit="GW" onChange={(v) => update("wind_onshore_gw", v)} />
               <SliderRow label="Wind Offshore" value={draft.wind_offshore_gw} min={8} max={90} step={1} unit="GW" onChange={(v) => update("wind_offshore_gw", v)} />
-              <SliderRow label="Biomasse" value={draft.biomass_gw} min={4} max={16} step={0.5} unit="GW" onChange={(v) => update("biomass_gw", v)} />
-              <SliderRow label="Wasserkraft" value={draft.hydro_gw} min={3} max={8} step={0.1} unit="GW" onChange={(v) => update("hydro_gw", v)} />
+              <SliderRow label="Biomasse (Basis 2025)" value={draft.biomass_gw} min={4} max={16} step={0.1} unit="GW" onChange={(v) => update("biomass_gw", v)} />
+              <SliderRow label="Wasserkraft (Basis 2025)" value={draft.hydro_gw} min={3} max={8} step={0.1} unit="GW" onChange={(v) => update("hydro_gw", v)} />
             </div>
           </div>
 
-          {/* Gekoppelter Batterie-Mix-Regler + CSV-Rueckschreibung */}
           <div style={{ ...CARD, background: "#f8fafc", borderColor: "#cbd5e1", display: "flex", flexDirection: "column", gap: 6 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <strong style={{ fontSize: 12.5 }}>Batterie-Mix (Groß ↔ Heim = 100 %) {cYear}</strong>
+              <strong style={{ fontSize: 12.5 }}>Batterie-Mix (Groß ↔ Heim = 100 %) · {costRec.csvFile}</strong>
+              <button
+                type="button"
+                onClick={handleWriteMixToCsv}
+                style={{ ...BTN, padding: "4px 10px", fontSize: 11.5, background: "#2563eb", color: "#fff", border: "none" }}
+              >
+                Mix in CSV speichern
+              </button>
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-              <SliderRow label="Anteil Großbatterien (utility)" value={utilShare} min={0} max={100} step={0.5} unit="%" onChange={handleUtilityChange} />
-              <SliderRow label="Anteil Heimspeicher (home)" value={homeShare} min={0} max={100} step={0.5} unit="%" onChange={handleHomeChange} />
+              <SliderRow label="Anteil Großbatterien (utility battery)" value={utilShare} min={0} max={100} step={0.5} unit="%" onChange={handleUtilityChange} />
+              <SliderRow label="Anteil Heimspeicher (home battery)" value={homeShare} min={0} max={100} step={0.5} unit="%" onChange={handleHomeChange} />
             </div>
             <div style={{ fontSize: 11, color: "#475569", display: "flex", justifyContent: "space-between" }}>
-              <span>Mix CAPEX: <strong>{fmt2(batMix.invPowerEurKw)} €/kW · {fmt2(batMix.invEnergyEurKwh)} €/kWh</strong></span>
-              <span>RTE: <strong>{fmt1(batMix.etaRteAc * 100)} %</strong></span>
+              <span>Mix CAPEX (CSV): <strong>{fmt2(batMix.invPowerEurKw)} €/kW · {fmt2(batMix.invEnergyEurKwh)} €/kWh</strong></span>
+              <span>AC-RTE: <strong>{fmt1(batMix.etaRteAc * 100)} %</strong></span>
             </div>
           </div>
 
-          {/* Kurzzeitspeicher & Langzeitspeicher nebeneinander */}
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
             <div style={{ ...CARD, display: "flex", flexDirection: "column", gap: 6 }}>
               <strong style={{ fontSize: 12.5 }}>3. Kurzzeitspeicher (Batterie &amp; PHS)</strong>
@@ -440,17 +476,16 @@ export default function ScenarioStudioView({
             </div>
 
             <div style={{ ...CARD, display: "flex", flexDirection: "column", gap: 6 }}>
-              <strong style={{ fontSize: 12.5 }}>4. Langzeitspeicher (H2 &amp; GuD-Backup)</strong>
+              <strong style={{ fontSize: 12.5 }}>4. Langzeitspeicher (H2 &amp; CCGT-Rückverstromung)</strong>
               <SliderRow label="Elektrolyse-Leistung" value={num(draft.electrolyzer_gw, draft.seasonal_power_gw)} min={0} max={100} step={2} unit="GW" onChange={(v) => update("electrolyzer_gw", v)} />
               <SliderRow label="H2-Kavernenkapazität" value={draft.seasonal_h2_twh} min={0} max={100} step={1} unit="TWh" onChange={(v) => update("seasonal_h2_twh", v)} />
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                 <SliderRow label="H2-Start 1. Jan" value={num(draft.h2_init_soc_pct, 65)} min={0} max={100} step={5} unit="%" onChange={(v) => update("h2_init_soc_pct", v)} />
-                <SliderRow label="H2-GuD Leistung" value={draft.reserve_gw} min={0} max={120} step={2} unit="GW" onChange={(v) => update("reserve_gw", v)} />
+                <SliderRow label="H2-CCGT Leistung" value={draft.reserve_gw} min={0} max={120} step={2} unit="GW" onChange={(v) => update("reserve_gw", v)} />
               </div>
             </div>
           </div>
 
-          {/* Flexibilisierung (DSM) & WACC */}
           <div style={{ ...CARD, display: "flex", flexDirection: "column", gap: 6 }}>
             <strong style={{ fontSize: 12.5 }}>5. Flexibilisierung (DSM) &amp; WACC</strong>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: 10 }}>
@@ -463,9 +498,7 @@ export default function ScenarioStudioView({
           </div>
 
           <div style={{ ...CARD, display: "flex", flexDirection: "column", gap: 5 }}>
-            <strong style={{ fontSize: 12.5 }}>
-              6. Begründung {isAi && <span style={{ fontSize: 11, color: "#7c3aed" }}>(vom KI-Assistenten erstellt)</span>}
-            </strong>
+            <strong style={{ fontSize: 12.5 }}>6. Begründung &amp; Studienbezug</strong>
             <textarea
               rows={2}
               value={draft.justification}
@@ -476,22 +509,35 @@ export default function ScenarioStudioView({
           </div>
         </div>
 
+        {/* Rechte Spalte: Ausschliesslich reale Jahresbilanz & vorhandene Speicherkosten aus costs_<Jahr>_software_speicher.csv */}
         <div style={{ overflowY: "auto", display: "flex", flexDirection: "column", gap: 10 }}>
-          <div style={CARD}>
-            <strong style={{ fontSize: 12.5 }}>Magisches Dreieck</strong>
-            <MagicalTriangleRadar scores={r.triangle_scores} />
-            <div style={{ fontSize: 10.5, color: "#64748b", textAlign: "center" }}>Blau = Szenario · Grau = Zielkorridor</div>
-          </div>
-
-          <div style={{ ...CARD, fontSize: 12, display: "grid", gap: 5, color: "#334155" }}>
-            <strong style={{ fontSize: 12.5, color: "#0f172a" }}>Jahresbilanz</strong>
+          <div style={{ ...CARD, fontSize: 12, display: "grid", gap: 6, color: "#334155" }}>
+            <strong style={{ fontSize: 13, color: "#0f172a" }}>Energetische Jahresbilanz</strong>
             <div style={{ display: "flex", justifyContent: "space-between" }}><span>Photovoltaik</span><strong>{fmt1(r.generation_split_twh.pv)} TWh</strong></div>
             <div style={{ display: "flex", justifyContent: "space-between" }}><span>Wind Onshore</span><strong>{fmt1(r.generation_split_twh.wind_onshore)} TWh</strong></div>
             <div style={{ display: "flex", justifyContent: "space-between" }}><span>Wind Offshore</span><strong>{fmt1(r.generation_split_twh.wind_offshore)} TWh</strong></div>
-            <div style={{ display: "flex", justifyContent: "space-between" }}><span>Biomasse &amp; Wasser</span><strong>{fmt1(r.generation_split_twh.bio_hydro)} TWh</strong></div>
-            <div style={{ display: "flex", justifyContent: "space-between" }}><span>Aus Speichern</span><strong>{fmt1(r.storage_supplied_twh)} TWh</strong></div>
-            <div style={{ display: "flex", justifyContent: "space-between", borderTop: "1px solid #e2e8f0", paddingTop: 5 }}>
-              <span>CAPEX / OPEX</span><strong>{fmt1(r.capex_bn)} / {fmt1(r.opex_bn)} Mrd. €</strong>
+            <div style={{ display: "flex", justifyContent: "space-between" }}><span>Biomasse &amp; Wasser (2025)</span><strong>{fmt1(r.generation_split_twh.bio_hydro)} TWh</strong></div>
+            <div style={{ display: "flex", justifyContent: "space-between", borderTop: "1px solid #f1f5f9", paddingTop: 5 }}>
+              <span>Abgabe aus Speichern</span><strong>{fmt1(r.storage_supplied_twh)} TWh</strong>
+            </div>
+            <div style={{ display: "flex", justifyContent: "space-between" }}>
+              <span>Abregelung (Überschuss)</span><strong>{fmt1(r.curtailment_twh)} TWh</strong>
+            </div>
+          </div>
+
+          <div style={{ ...CARD, fontSize: 12, display: "grid", gap: 6, color: "#334155" }}>
+            <div>
+              <strong style={{ fontSize: 13, color: "#0f172a", display: "block" }}>Speicherkosten (aus CSV)</strong>
+              <span style={{ fontSize: 11, color: "#64748b" }}>Quelle: {costRec.csvFile} (WACC {fmt1(wacc)} %)</span>
+            </div>
+            <div style={{ display: "flex", justifyContent: "space-between" }}><span>Batterie-Mix (Groß/Heim)</span><strong>{fmt0(batCostMio)} Mio. €/a</strong></div>
+            <div style={{ display: "flex", justifyContent: "space-between" }}><span>Pumpspeicher (PHS)</span><strong>{fmt0(phsCostMio)} Mio. €/a</strong></div>
+            <div style={{ display: "flex", justifyContent: "space-between" }}><span>Elektrolyse (electrolysis)</span><strong>{fmt0(ptgCostMio)} Mio. €/a</strong></div>
+            <div style={{ display: "flex", justifyContent: "space-between" }}><span>H2-Kaverne (underground)</span><strong>{fmt0(cavCostMio)} Mio. €/a</strong></div>
+            <div style={{ display: "flex", justifyContent: "space-between" }}><span>H2-CCGT Rückverstromung</span><strong>{fmt0(gudCostMio)} Mio. €/a</strong></div>
+            <div style={{ display: "flex", justifyContent: "space-between", borderTop: "2px solid #e2e8f0", paddingTop: 6, color: "#5b21b6", fontSize: 13 }}>
+              <strong>Summe Speicherkosten</strong>
+              <strong>{fmt2(liveStorageBn)} Mrd. €/a</strong>
             </div>
           </div>
         </div>

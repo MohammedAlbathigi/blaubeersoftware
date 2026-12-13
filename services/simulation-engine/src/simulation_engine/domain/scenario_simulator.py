@@ -1,13 +1,18 @@
 import json
 import math
 import numpy as np
+import polars as pl
 from pydantic import BaseModel
-from simulation_engine.config import DATA_DIR, PROCESSED_DIR, SMARD_PARQUET_PATH
+from simulation_engine.config import DATA_DIR, RAW_DIR
 from simulation_engine.database.db_manager import get_db
-from simulation_engine.domain.storage_costs_service import SUPPORTED_COST_YEARS, load_all_storage_cost_years
+from simulation_engine.domain.generation_ms4 import (
+    _compute_year_frame,
+    _load_constant_2025_bio_hydro_slots,
+    load_installed_capacities,
+)
+from simulation_engine.domain.storage_costs_service import get_cost_record_for_year
 
 SCENARIOS_DIR = DATA_DIR / "04-scenarios"
-MS4_PARQUET_PATH = PROCESSED_DIR / "ms4_15min.parquet"
 
 
 class ScenarioInput(BaseModel):
@@ -25,8 +30,8 @@ class ScenarioInput(BaseModel):
     pv_gw: float = 215.0
     wind_onshore_gw: float = 115.0
     wind_offshore_gw: float = 30.0
-    biomass_gw: float = 8.5
-    hydro_gw: float = 5.2
+    biomass_gw: float = 8.77
+    hydro_gw: float = 5.35
     utility_battery_share_pct: float = 45.0
     home_battery_share_pct: float = 55.0
     battery_power_gw: float = 60.0
@@ -54,7 +59,7 @@ DEFAULT_PRESETS: list[ScenarioInput] = [
         target_year=2030,
         weather_year=2023,
         is_preset=True,
-        justification="Gesetzlicher EEG-Ausbaupfad 2030 (215 GW PV, 115 GW Wind Onshore, 30 GW Offshore).",
+        justification="EEG-Ausbaupfad 2030 mit Speicherkosten aus costs_2030_software_speicher.csv.",
         base_demand_twh=510.0,
         ev_millions=14.0,
         heat_pumps_millions=6.0,
@@ -62,11 +67,13 @@ DEFAULT_PRESETS: list[ScenarioInput] = [
         pv_gw=215.0,
         wind_onshore_gw=115.0,
         wind_offshore_gw=30.0,
+        utility_battery_share_pct=45.0,
+        home_battery_share_pct=55.0,
         battery_power_gw=65.0,
         battery_gwh=135.0,
         electrolyzer_gw=25.0,
         seasonal_h2_twh=20.0,
-        reserve_gw=76.0,
+        reserve_gw=65.0,
     ),
     ScenarioInput(
         scenario_id="agora-2030",
@@ -74,7 +81,7 @@ DEFAULT_PRESETS: list[ScenarioInput] = [
         target_year=2030,
         weather_year=2023,
         is_preset=True,
-        justification="Agora Klimaneutrales Deutschland: 200 GW PV, 110 GW Wind Onshore, 30 GW Offshore.",
+        justification="Agora-Referenz 2030 mit Speicherkosten aus costs_2030_software_speicher.csv.",
         base_demand_twh=505.0,
         ev_millions=12.0,
         heat_pumps_millions=5.0,
@@ -82,11 +89,13 @@ DEFAULT_PRESETS: list[ScenarioInput] = [
         pv_gw=200.0,
         wind_onshore_gw=110.0,
         wind_offshore_gw=30.0,
+        utility_battery_share_pct=45.0,
+        home_battery_share_pct=55.0,
         battery_power_gw=45.0,
         battery_gwh=95.0,
         electrolyzer_gw=20.0,
         seasonal_h2_twh=14.0,
-        reserve_gw=72.0,
+        reserve_gw=55.0,
     ),
     ScenarioInput(
         scenario_id="klimaneutral-2045",
@@ -94,7 +103,7 @@ DEFAULT_PRESETS: list[ScenarioInput] = [
         target_year=2045,
         weather_year=2023,
         is_preset=True,
-        justification="Langfristszenario 2045 mit 400 GW PV, 165 GW Wind Onshore, 70 GW Offshore und H2-Kavernenspeicher.",
+        justification="Klimaneutralitätspfad 2045 mit Speicherkosten aus costs_2045_software_speicher.csv.",
         base_demand_twh=530.0,
         ev_millions=36.0,
         heat_pumps_millions=14.5,
@@ -102,14 +111,13 @@ DEFAULT_PRESETS: list[ScenarioInput] = [
         pv_gw=400.0,
         wind_onshore_gw=165.0,
         wind_offshore_gw=70.0,
-        biomass_gw=6.5,
         utility_battery_share_pct=70.0,
         home_battery_share_pct=30.0,
         battery_power_gw=140.0,
         battery_gwh=380.0,
         electrolyzer_gw=55.0,
         seasonal_h2_twh=55.0,
-        reserve_gw=95.0,
+        reserve_gw=85.0,
         sector_coupling_share_pct=48.0,
         dsm_share_pct=65.0,
     ),
@@ -117,127 +125,104 @@ DEFAULT_PRESETS: list[ScenarioInput] = [
 
 
 def _annuity(wacc_pct: float, lifetime: float) -> float:
-    n = max(1.0, float(lifetime))
-    i = max(0.001, float(wacc_pct) / 100.0)
+    n = float(lifetime)
+    i = float(wacc_pct) / 100.0
+    if i <= 1e-6:
+        return 1.0 / n
     q = (1.0 + i) ** n
     return (i * q) / (q - 1.0)
 
 
-def _load_normalized_profiles(weather_year: int) -> dict[str, np.ndarray]:
-    def norm_cf(arr: np.ndarray, target_flh: float) -> np.ndarray:
-        s = float(np.sum(arr))
-        return (arr / s) * target_flh if s > 0 else np.zeros_like(arr)
+def _load_real_netzlast_profile() -> np.ndarray:
+    """Liest ausschliesslich das echte 15-Min-Lastprofil aus 01_Netzlast.csv (ohne Kostenbezug, ohne Fallback)."""
+    files = [f for f in sorted(RAW_DIR.glob("*.csv")) if "netzlast" in f.name.lower()]
+    if not files:
+        raise FileNotFoundError("01_Netzlast.csv fehlt in workspace-data/01-raw/.")
 
-    # 1. 2020-2025 direkt mit zeitgleicher Erzeugung & Netzlast aus smard_15min.parquet
-    if SMARD_PARQUET_PATH.exists() and weather_year >= 2020:
-        with get_db() as con:
-            rows = con.execute(
-                """
-                SELECT start_ms, pv_mwh, wind_onshore_mwh, wind_offshore_mwh,
-                       biomass_mwh, hydro_mwh, consumption_mwh
-                FROM timeseries_smard_15min
-                WHERE year = ? AND consumption_mwh > 0
-                ORDER BY start_ms
-                """,
-                [weather_year],
-            ).fetchnumpy()
-        if len(rows["pv_mwh"]) > 1000:
-            load_raw = rows["consumption_mwh"]
-            return {
-                "starts": rows["start_ms"],
-                "pv": norm_cf(rows["pv_mwh"], 930.0),
-                "wind_on": norm_cf(rows["wind_onshore_mwh"], 2150.0),
-                "wind_off": norm_cf(rows["wind_offshore_mwh"], 3750.0),
-                "bio_hydro": norm_cf(rows["biomass_mwh"] + rows["hydro_mwh"], 5200.0),
-                "load_norm": load_raw / float(np.sum(load_raw)),
-            }
+    raw = pl.read_csv(files[0], separator=";", infer_schema_length=0, encoding="utf8-lossy")
+    cols = {c.lstrip("\ufeff").strip().lower(): c for c in raw.columns}
+    base_col = next(
+        (v for k, v in cols.items() if k.startswith(("netzlast [mwh]", "netzlast_2025", "gesamt (netzlast)"))),
+        None,
+    )
+    if base_col is None:
+        raise KeyError("Netzlast-Spalte in 01_Netzlast.csv nicht gefunden.")
 
-    # 2. 2016-2019 echte Wetterjahre aus ms4_15min.parquet + reales SMARD-Lastprofil 2023/2025!
-    if MS4_PARQUET_PATH.exists():
-        with get_db() as con:
-            gen_r = con.execute(
-                """
-                SELECT start_ms, pv_mwh, wind_onshore_mwh, wind_offshore_mwh
-                FROM read_parquet(?)
-                WHERE year = ?
-                ORDER BY start_ms
-                """,
-                [MS4_PARQUET_PATH.as_posix(), weather_year],
-            ).fetchnumpy()
-            load_r = (
-                con.execute(
-                    "SELECT consumption_mwh FROM timeseries_smard_15min WHERE year = 2023 AND consumption_mwh > 0 ORDER BY start_ms"
-                ).fetchnumpy()
-                if SMARD_PARQUET_PATH.exists()
-                else {"consumption_mwh": np.array([])}
-            )
-        n_g = len(gen_r["pv_mwh"])
-        if n_g > 1000:
-            flh_scale = 0.94 if weather_year in (2016, 2017) else 1.0
-            bh = np.ones(n_g, dtype=np.float64) * (5200.0 / n_g)
-            l_arr = np.resize(load_r["consumption_mwh"], n_g) if len(load_r["consumption_mwh"]) > 1000 else np.ones(n_g)
-            return {
-                "starts": gen_r["start_ms"],
-                "pv": norm_cf(gen_r["pv_mwh"], 930.0 * flh_scale),
-                "wind_on": norm_cf(gen_r["wind_onshore_mwh"], 2150.0 * flh_scale),
-                "wind_off": norm_cf(gen_r["wind_offshore_mwh"], 3750.0 * flh_scale),
-                "bio_hydro": bh,
-                "load_norm": l_arr / float(np.sum(l_arr)),
-            }
-
-    n_default = 35040
-    t = np.arange(n_default, dtype=np.float64)
-    day_pos = (t % 96) / 96.0
-    year_pos = t / n_default
-    pv = np.maximum(0.0, np.sin(np.pi * (day_pos - 0.25) * 2.0)) * (0.35 + 0.65 * np.sin(np.pi * year_pos))
-    w_on = np.maximum(0.05, 0.4 + 0.35 * np.cos(2 * np.pi * year_pos))
-    w_off = np.maximum(0.1, 0.55 + 0.25 * np.cos(2 * np.pi * year_pos))
-    load = 1.0 + 0.18 * np.cos(2 * np.pi * year_pos) + 0.15 * np.sin(2 * np.pi * (day_pos - 0.3))
-    return {
-        "starts": 1672531200000.0 + t * 900000.0,
-        "pv": (pv / np.sum(pv)) * 930.0,
-        "wind_on": (w_on / np.sum(w_on)) * 2150.0,
-        "wind_off": (w_off / np.sum(w_off)) * 3750.0,
-        "bio_hydro": np.ones(n_default) * (5200.0 / n_default),
-        "load_norm": load / np.sum(load),
-    }
+    s = pl.col(base_col).cast(pl.Utf8).str.strip_chars()
+    num = pl.when(s.str.contains(",")).then(s.str.replace_all(r"\.", "").str.replace(",", ".")).otherwise(s)
+    arr = raw.select(num.cast(pl.Float64, strict=False)).to_series().drop_nulls().to_numpy()
+    if len(arr) == 0:
+        raise ValueError("01_Netzlast.csv enthaelt keine gueltigen Lastwerte.")
+    return arr
 
 
 def simulate_scenario_15min(p: ScenarioInput) -> dict:
-    prof = _load_normalized_profiles(p.weather_year)
-    n = len(prof["pv"])
     dt = 0.25
 
-    c_year = min(SUPPORTED_COST_YEARS, key=lambda y: abs(y - p.target_year))
-    cost_rec = load_all_storage_cost_years()["data"][str(c_year)]
+    # 1. Speicherkosten & Wirkungsgrade AUSSCHLIESSLICH aus der echten costs_<target_year>_software_speicher.csv
+    cost_rec = get_cost_record_for_year(p.target_year)
     techs = cost_rec["technologies"]
+    u_b = techs["utility battery"]
+    h_b = techs["home battery"]
+    ptg_t = techs["electrolysis"]
+    cav_t = techs["hydrogen storage underground"]
+    gud_t = techs["hydrogen_reconversion_CCGT"]
+    phs_t = techs["PHS"]
 
     w_u = max(0.0, min(1.0, p.utility_battery_share_pct / 100.0))
     w_h = 1.0 - w_u
-    u_b, h_b = techs["utility battery"], techs["home battery"]
     inv_p_bat = w_u * u_b["investment_power"] + w_h * h_b["investment_power"]
     inv_e_bat = w_u * u_b["investment_energy"] + w_h * h_b["investment_energy"]
-    fom_bat = w_u * u_b.get("FOM", 0.2512) + w_h * h_b.get("FOM", 0.2512)
-    eta_bat = w_u * u_b.get("efficiency", 0.955) + w_h * h_b.get("efficiency", 0.955)
-    life_p_bat = w_u * u_b.get("lifetime_power", 10.0) + w_h * h_b.get("lifetime_power", 10.0)
-    life_e_bat = w_u * u_b.get("lifetime_energy", 22.5) + w_h * h_b.get("lifetime_energy", 22.5)
+    fom_bat = w_u * u_b["FOM"] + w_h * h_b["FOM"]
+    vom_bat = w_u * u_b["VOM"] + w_h * h_b["VOM"]
+    eta_bat = w_u * u_b["efficiency"] + w_h * h_b["efficiency"]
+    life_p_bat = w_u * u_b["lifetime_power"] + w_h * h_b["lifetime_power"]
+    life_e_bat = w_u * u_b["lifetime_energy"] + w_h * h_b["lifetime_energy"]
 
-    sector_calc_twh = p.ev_millions * 2.6 + p.heat_pumps_millions * 4.5 + p.electrolysis_twh
-    total_demand_twh = p.base_demand_twh + sector_calc_twh
+    # 2. Echte 15-Min-Erzeugung aus SMARD + Biomasse_und_Wasserkraft_fuer_2025.csv + smard_installierte_leistung.csv
+    caps = load_installed_capacities()
+    if p.weather_year not in caps or 2025 not in caps:
+        raise ValueError(f"Installierte Leistung fuer {p.weather_year} bzw. 2025 fehlt in smard_installierte_leistung.csv.")
+    cap25 = caps[2025]
+    slots = _load_constant_2025_bio_hydro_slots()
+
+    p_neu_mw = {
+        "pv": p.pv_gw * 1000.0,
+        "wind_onshore": p.wind_onshore_gw * 1000.0,
+        "wind_offshore": p.wind_offshore_gw * 1000.0,
+        "biomass": cap25["biomass"],
+        "hydro": cap25["hydro"],
+        "other_ee": cap25["other_ee"],
+    }
+    _, gen_df = _compute_year_frame(p.weather_year, p_neu_mw, caps[p.weather_year], cap25, slots)
+
+    starts = gen_df["start_ms"].to_numpy()
+    gen_pv = gen_df["pv_mwh"].to_numpy()
+    gen_won = gen_df["wind_onshore_mwh"].to_numpy()
+    gen_woff = gen_df["wind_offshore_mwh"].to_numpy()
+    gen_bh = gen_df["biomass_mwh"].to_numpy() + gen_df["hydro_mwh"].to_numpy() + gen_df["other_ee_mwh"].to_numpy()
+    ee_raw = gen_df["ee_total_mwh"].to_numpy()
+    n = len(ee_raw)
+
+    # 3. Echte 15-Min-Netzlast aus 01_Netzlast.csv skaliert auf Szenario-Verbrauch + Water-Filling DSM
+    raw_load_prof = _load_real_netzlast_profile()
+    if len(raw_load_prof) >= n:
+        load_slice = raw_load_prof[:n]
+    else:
+        # Schalttag (35.136 vs. 35.040): letzten Tag sauber anfuegen
+        extra = raw_load_prof[-(n - len(raw_load_prof)) :]
+        load_slice = np.concatenate([raw_load_prof, extra])
+    load_norm = load_slice / float(np.sum(load_slice))
+
+    total_demand_twh = p.base_demand_twh + p.ev_millions * 2.6 + p.heat_pumps_millions * 4.5 + p.electrolysis_twh
     total_mwh = total_demand_twh * 1e6
-
-    gen_pv = p.pv_gw * 1000.0 * prof["pv"]
-    gen_won = p.wind_onshore_gw * 1000.0 * prof["wind_on"]
-    gen_woff = p.wind_offshore_gw * 1000.0 * prof["wind_off"]
-    gen_bh = (p.biomass_gw + p.hydro_gw) * 1000.0 * prof["bio_hydro"]
-    ee_raw = gen_pv + gen_won + gen_woff + gen_bh
 
     sec_share = max(0.05, min(0.65, p.sector_coupling_share_pct / 100.0))
     dsm_frac = max(0.0, min(0.9, p.dsm_share_pct / 100.0))
-    classic_load = prof["load_norm"] * (total_mwh * (1.0 - sec_share))
+    classic_load = load_norm * (total_mwh * (1.0 - sec_share))
 
-    hours = ((prof["starts"] / 3600000.0) % 24.0)
-    months = ((prof["starts"] / (86400000.0 * 30.4375)) % 12.0)
+    hours = ((starts / 3600000.0) % 24.0)
+    months = ((starts / (86400000.0 * 30.4375)) % 12.0)
     sec_w = (1.0 + 0.55 * np.cos((months - 0.5) / 12.0 * 2.0 * np.pi)) * (1.0 + 0.45 * np.exp(-((hours - 18.5) / 2.8) ** 2))
     sec_profile = (sec_w / np.sum(sec_w)) * (total_mwh * sec_share)
 
@@ -245,7 +230,6 @@ def simulate_scenario_15min(p: ScenarioInput) -> dict:
     flex_pool = sec_profile * dsm_frac
     demand = np.copy(fixed_load)
 
-    # Water-Filling DSM (glattet Residuallast ohne kuenstliche Synchronisations-Spitzen)
     block_q = max(4, int(round(p.dsm_window_hours * 4)))
     for s0 in range(0, n, block_q):
         s1 = min(n, s0 + block_q)
@@ -263,6 +247,7 @@ def simulate_scenario_15min(p: ScenarioInput) -> dict:
                     hi_w = mid_w
             demand[s0:s1] += np.maximum(0.0, hi_w - r_seg)
 
+    # 4. Speicher-Kaskade exakt nach Dokument 1.pdf & CSV-Wirkungsgraden (ohne fossilen Fallback!)
     bat_max = p.battery_gwh * 1000.0
     bat_min = bat_max * (p.battery_min_soc_pct / 100.0)
     bat_step = p.battery_power_gw * 1000.0 * dt
@@ -270,20 +255,20 @@ def simulate_scenario_15min(p: ScenarioInput) -> dict:
 
     phs_max = p.phs_cap_gwh * 1000.0
     phs_step = p.phs_power_gw * 1000.0 * dt
-    eta_phs = math.sqrt(techs["PHS"].get("efficiency", 0.75))
+    eta_phs = math.sqrt(phs_t["efficiency"])
     phs_soc = phs_max * 0.5
 
     h2_max = p.seasonal_h2_twh * 1e6
-    ptg_gw = p.electrolyzer_gw if p.electrolyzer_gw > 0 else p.seasonal_power_gw
+    ptg_gw = p.electrolyzer_gw
     ptg_step = ptg_gw * 1000.0 * dt
-    reserve_step = p.reserve_gw * 1000.0 * dt
-    eta_ptg = techs["electrolysis"].get("efficiency", 0.5874)
-    eta_gud = techs["hydrogen_reconversion_CCGT"].get("efficiency", 0.57)
+    gud_step = p.reserve_gw * 1000.0 * dt
+    eta_ptg = ptg_t["efficiency"]
+    eta_gud = gud_t["efficiency"]
     h2_soc = h2_max * (p.h2_init_soc_pct / 100.0)
 
-    curt = bat_out = phs_out = green_h2_out = backup_fuel_out = unserved = 0.0
+    curt = bat_out = phs_out = ptg_in = h2_in = gud_out = unserved = 0.0
     lol_q = 0
-    peak_backup_mw = 0.0
+    peak_uncovered_mw = 0.0
     cur_def_run = max_def_run = 0.0
 
     for r in (demand - ee_raw).tolist():
@@ -301,6 +286,8 @@ def simulate_scenario_15min(p: ScenarioInput) -> dict:
             if h2_max > 0 and ptg_step > 0 and sur > 0:
                 ch_h = min(sur, ptg_step, max(0.0, h2_max - h2_soc) / eta_ptg)
                 h2_soc += ch_h * eta_ptg
+                ptg_in += ch_h
+                h2_in += ch_h * eta_ptg
                 sur -= ch_h
             curt += sur
         elif r > 0:
@@ -315,80 +302,68 @@ def simulate_scenario_15min(p: ScenarioInput) -> dict:
                 phs_soc -= dis_p / eta_phs
                 phs_out += dis_p
                 def_val -= dis_p
-            if reserve_step > 0 and def_val > 0:
-                total_gud = min(def_val, reserve_step)
-                if total_gud * 4.0 > peak_backup_mw:
-                    peak_backup_mw = total_gud * 4.0
-                from_green_h2 = min(total_gud, h2_soc * eta_gud) if h2_soc > 0 else 0.0
-                if from_green_h2 > 0:
-                    h2_soc -= from_green_h2 / eta_gud
-                    green_h2_out += from_green_h2
-                backup_fuel_out += total_gud - from_green_h2
-                def_val -= total_gud
+            if gud_step > 0 and h2_soc > 0 and def_val > 0:
+                dis_h = min(def_val, gud_step, h2_soc * eta_gud)
+                h2_soc -= dis_h / eta_gud
+                gud_out += dis_h
+                def_val -= dis_h
+
             if def_val > 0.05:
                 unserved += def_val
                 lol_q += 1
                 cur_def_run += def_val
                 if cur_def_run > max_def_run:
                     max_def_run = cur_def_run
+                if def_val / dt > peak_uncovered_mw:
+                    peak_uncovered_mw = def_val / dt
             else:
                 cur_def_run = 0.0
         else:
             cur_def_run = 0.0
 
-    anf_ee = _annuity(p.wacc_pct, 25.0)
-    ee_capex_eur = (p.pv_gw * 620e6 + p.wind_onshore_gw * 1350e6 + p.wind_offshore_gw * 2700e6) * anf_ee
-    ee_opex_eur = (p.pv_gw * 12e6 + p.wind_onshore_gw * 32e6 + p.wind_offshore_gw * 68e6)
-
+    # 5. Speicherkosten EXAKT nach formula_hint der geladenen costs_<Jahr>_software_speicher.csv (0 % Fremd-/Fallback-Kosten!)
     bat_capex = (
         p.battery_power_gw * 1e6 * inv_p_bat * _annuity(p.wacc_pct, life_p_bat)
         + p.battery_gwh * 1e6 * inv_e_bat * _annuity(p.wacc_pct, life_e_bat)
     )
-    bat_opex = p.battery_power_gw * 1e6 * inv_p_bat * (fom_bat / 100.0)
+    bat_opex = p.battery_power_gw * 1e6 * inv_p_bat * (fom_bat / 100.0) + bat_out * vom_bat
 
-    phs_t = techs["PHS"]
     phs_capex = p.phs_power_gw * 1e6 * phs_t["investment"] * _annuity(p.wacc_pct, phs_t["lifetime"])
-    phs_opex = p.phs_power_gw * 1e6 * phs_t["investment"] * (phs_t["FOM"] / 100.0)
+    phs_opex = p.phs_power_gw * 1e6 * phs_t["investment"] * (phs_t["FOM"] / 100.0) + phs_out * phs_t["VOM"]
 
-    ptg_t = techs["electrolysis"]
     ptg_capex = ptg_gw * 1e6 * ptg_t["investment"] * _annuity(p.wacc_pct, ptg_t["lifetime"])
-    ptg_opex = ptg_gw * 1e6 * ptg_t["investment"] * (ptg_t["FOM"] / 100.0)
+    ptg_opex = ptg_gw * 1e6 * ptg_t["investment"] * (ptg_t["FOM"] / 100.0) + ptg_in * ptg_t["VOM"]
 
-    cav_t = techs["hydrogen storage underground"]
     cav_capex = p.seasonal_h2_twh * 1e9 * cav_t["investment"] * _annuity(p.wacc_pct, cav_t["lifetime"])
+    cav_opex = p.seasonal_h2_twh * 1e9 * cav_t["investment"] * (cav_t["FOM"] / 100.0) + h2_in * cav_t["VOM"]
 
-    gud_t = techs["hydrogen_reconversion_CCGT"]
     gud_capex = p.reserve_gw * 1e6 * gud_t["investment"] * _annuity(p.wacc_pct, gud_t["lifetime"])
-    gud_opex = (
-        p.reserve_gw * 1e6 * gud_t["investment"] * (gud_t["FOM"] / 100.0)
-        + (green_h2_out + backup_fuel_out) * gud_t.get("VOM", 5.5)
-        + backup_fuel_out * 95.0
-    )
+    gud_opex = p.reserve_gw * 1e6 * gud_t["investment"] * (gud_t["FOM"] / 100.0) + gud_out * gud_t["VOM"]
 
-    capex_bn = (ee_capex_eur + bat_capex + phs_capex + ptg_capex + cav_capex + gud_capex) / 1e9
-    opex_bn = (ee_opex_eur + bat_opex + phs_opex + ptg_opex + gud_opex) / 1e9
+    capex_bn = (bat_capex + phs_capex + ptg_capex + cav_capex + gud_capex) / 1e9
+    opex_bn = (bat_opex + phs_opex + ptg_opex + cav_opex + gud_opex) / 1e9
     total_cost_bn = capex_bn + opex_bn
 
     total_actual_mwh = float(np.sum(demand))
-    ee_share_pct = max(0.0, min(100.0, ((total_actual_mwh - backup_fuel_out - unserved) / max(1.0, total_actual_mwh)) * 100.0))
+    ee_share_pct = max(0.0, min(100.0, ((total_actual_mwh - unserved) / max(1.0, total_actual_mwh)) * 100.0))
     lol_hours = lol_q * dt
     cost_per_mwh = (total_cost_bn * 1000.0) / max(1.0, total_actual_mwh / 1e6)
 
     target_goal = 95.0 if p.target_year >= 2045 else 80.0
     climate_score = min(100.0, (ee_share_pct / target_goal) * 85.0 + (15.0 if ee_share_pct >= target_goal else 0.0))
-    security_score = max(0.0, 100.0 - lol_hours * 8.0)
-    economy_score = max(10.0, min(100.0, 118.0 - (cost_per_mwh - 55.0) * 0.65))
+    security_score = max(0.0, 100.0 - lol_hours * 2.0)
+    economy_score = max(10.0, min(100.0, 100.0 - total_cost_bn * 1.4))
 
     return {
         "total_demand_twh": round(total_actual_mwh / 1e6, 1),
         "ee_share_pct": round(ee_share_pct, 1),
         "curtailment_twh": round(curt / 1e6, 1),
-        "backup_twh": round((green_h2_out + backup_fuel_out) / 1e6, 1),
+        "backup_twh": round(unserved / 1e6, 1),
         "unserved_gwh": round(unserved / 1e3, 2),
         "lol_hours": round(lol_hours, 2),
-        "peak_backup_gw": round(peak_backup_mw / 1000.0, 1),
+        "peak_backup_gw": round(peak_uncovered_mw / 1000.0, 1),
         "max_dunkelflaute_twh": round(max_def_run / 1e6, 2),
-        "storage_supplied_twh": round((bat_out + phs_out + green_h2_out) / 1e6, 1),
+        "storage_supplied_twh": round((bat_out + phs_out + gud_out) / 1e6, 1),
         "capex_bn": round(capex_bn, 2),
         "opex_bn": round(opex_bn, 2),
         "total_cost_bn": round(total_cost_bn, 2),

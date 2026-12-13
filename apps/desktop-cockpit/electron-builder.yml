@@ -22,8 +22,6 @@ extraResources:
       - "**/*"
       - "!*.wal"
       - "!05-exports/*"
-  - from: ../../llm-runtime
-    to: llm
 win:
   icon: public/icon.ico
   target:

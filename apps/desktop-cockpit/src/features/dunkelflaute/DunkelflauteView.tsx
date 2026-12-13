@@ -1,19 +1,20 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from "react";
 import * as d3 from "d3";
 import ScenarioBadge from "../../components/layout/ScenarioBadge";
-import { FONT, formatDate, type DbBinaryData } from "../baseline-analysis/smardDataModel";
+import { FONT, formatDate } from "../baseline-analysis/smardDataModel";
 import type { ScenarioRecord } from "../scenario-studio/ScenarioStudioView";
 import {
-  buildNormalizedSeries,
   buildParamsFromStudioScenario,
-  fetchDuckDbRawForDunkelflaute,
+  fetchAvailableWeatherYearsAndRef,
+  fetchRealNetzlastMwh,
+  fetchRealWeatherYearSeries,
   fetchStorageCostCatalog,
   runQuarterHourSimulation,
   type StorageCostCatalog,
-  type YearCostRecord,
+  type WeatherYearSeries,
 } from "./dunkelflauteModel";
 
-type ViewTab = "rldc" | "timeseries" | "comparison";
+type ViewTab = "rldc" | "timeseries" | "comparison" | "csv";
 type Hover = { x: number; y: number; w: number; h: number };
 
 const M = { left: 62, right: 32, top: 24, bottom: 34 };
@@ -21,20 +22,6 @@ const shortDate = d3.utcFormat("%d.%m. %H:%M");
 const f1 = new Intl.NumberFormat("de-DE", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 const f2 = new Intl.NumberFormat("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const f0 = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 0 });
-
-const FALLBACK_YEAR_RECORD: YearCostRecord = {
-  year: 2030,
-  csvFile: null,
-  defaultUtilitySharePct: 45.0,
-  technologies: {
-    "utility battery": { investment_power: 195.0, investment_energy: 172.0, FOM: 0.2512, VOM: 0.0, efficiency: 0.96, lifetime_power: 10.0, lifetime_energy: 24.0 },
-    "home battery": { investment_power: 320.42, investment_energy: 285.91, FOM: 0.2512, VOM: 0.0, efficiency: 0.96, lifetime_power: 10.0, lifetime_energy: 24.0 },
-    electrolysis: { investment: 1650.0, FOM: 3.5, VOM: 0.0, efficiency: 0.63, lifetime: 25.0 },
-    "hydrogen storage underground": { investment: 2.8, FOM: 0.0, VOM: 0.0, lifetime: 100.0 },
-    hydrogen_reconversion_CCGT: { investment: 1050.0, FOM: 3.2, VOM: 5.5, efficiency: 0.58, lifetime: 25.0 },
-    PHS: { investment: 2888.53, FOM: 1.0, VOM: 0.0, efficiency: 0.75, lifetime: 80.0 },
-  },
-};
 
 const CARD: CSSProperties = { background: "#ffffff", borderRadius: 10, border: "1px solid #e2e8f0", padding: "10px 14px" };
 const BTN: CSSProperties = { padding: "5px 10px", fontSize: 12, fontFamily: FONT, borderRadius: 6, border: "1px solid #cbd5e1", background: "#fff", color: "#1e293b", cursor: "pointer", fontWeight: 600 };
@@ -55,10 +42,14 @@ export default function DunkelflauteView({
 }) {
   const activeScen = scenario ?? activeStudioScenario;
 
-  const [raw, setRaw] = useState<DbBinaryData | null>(null);
   const [catalog, setCatalog] = useState<StorageCostCatalog | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [yearFilter, setYearFilter] = useState<number | "all">(activeScen?.params.weather_year ?? 2023);
+  const [validYears, setValidYears] = useState<number[]>([]);
+  const [refCaps, setRefCaps] = useState<{ refPvGw: number; refWindOnGw: number; refWindOffGw: number } | null>(null);
+  const [netzlastMwh, setNetzlastMwh] = useState<Float64Array | null>(null);
+  const [genSeries, setGenSeries] = useState<WeatherYearSeries | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string>("");
+
+  const [weatherYear, setWeatherYear] = useState<number>(activeScen?.params.weather_year ?? 2023);
   const [tab, setTab] = useState<ViewTab>("rldc");
   const [tsStart, setTsStart] = useState(0);
   const [hover, setHover] = useState<Hover | null>(null);
@@ -68,30 +59,48 @@ export default function DunkelflauteView({
 
   useEffect(() => {
     let cancelled = false;
-    Promise.all([fetchDuckDbRawForDunkelflaute(engineUrl), fetchStorageCostCatalog(engineUrl)])
-      .then(([dbRes, catRes]) => {
+    setErrorMsg("");
+    Promise.all([
+      fetchStorageCostCatalog(engineUrl),
+      fetchAvailableWeatherYearsAndRef(engineUrl),
+      fetchRealNetzlastMwh(engineUrl),
+    ])
+      .then(([cat, wyMeta, nl]) => {
         if (cancelled) return;
-        setRaw(dbRes);
-        setCatalog(catRes);
+        setCatalog(cat);
+        setValidYears(wyMeta.years);
+        setRefCaps({ refPvGw: wyMeta.refPvGw, refWindOnGw: wyMeta.refWindOnGw, refWindOffGw: wyMeta.refWindOffGw });
+        setNetzlastMwh(nl);
       })
-      .finally(() => !cancelled && setLoading(false));
+      .catch((err) => !cancelled && setErrorMsg(String(err)));
     return () => {
       cancelled = true;
     };
   }, [engineUrl]);
 
   useEffect(() => {
-    if (activeScen) setYearFilter(activeScen.params.weather_year);
+    if (activeScen) setWeatherYear(activeScen.params.weather_year);
   }, [activeScen?.params.scenario_id]);
 
-  const params = useMemo(() => buildParamsFromStudioScenario(activeScen, catalog), [activeScen, catalog]);
-  const activeCostRec: YearCostRecord = catalog?.data[String(params.targetYear)] ?? { ...FALLBACK_YEAR_RECORD, year: params.targetYear };
+  useEffect(() => {
+    if (!refCaps) return;
+    let cancelled = false;
+    const effWy = validYears.includes(weatherYear) ? weatherYear : validYears[validYears.length - 1] ?? 2023;
+    fetchRealWeatherYearSeries(engineUrl, effWy, refCaps)
+      .then((s) => !cancelled && setGenSeries(s))
+      .catch((err) => !cancelled && setErrorMsg(String(err)));
+    return () => {
+      cancelled = true;
+    };
+  }, [engineUrl, weatherYear, refCaps, validYears]);
 
-  const validYears = raw ? raw.availableYears.filter((y) => y <= 2025) : [];
-  const effYear = yearFilter === "all" || validYears.includes(yearFilter) ? yearFilter : validYears[validYears.length - 1] ?? 2023;
+  const params = useMemo(() => (catalog ? buildParamsFromStudioScenario(activeScen, catalog) : null), [activeScen, catalog]);
+  const activeCostRec = catalog && params ? catalog.data[String(params.targetYear)] : null;
 
-  const aligned = useMemo(() => (raw ? buildNormalizedSeries(raw, effYear) : null), [raw, effYear]);
-  const sim = useMemo(() => (aligned ? runQuarterHourSimulation(aligned, params, activeCostRec) : null), [aligned, params, activeCostRec]);
+  const sim = useMemo(
+    () => (genSeries && netzlastMwh && params && activeCostRec ? runQuarterHourSimulation(genSeries, netzlastMwh, params, activeCostRec) : null),
+    [genSeries, netzlastMwh, params, activeCostRec]
+  );
 
   const rldc = useMemo(() => {
     if (!sim) return null;
@@ -102,21 +111,21 @@ export default function DunkelflauteView({
   }, [sim]);
 
   const allCompareList = useMemo(() => {
-    if (!aligned) return [];
+    if (!genSeries || !netzlastMwh || !catalog) return [];
     const list = scenarios.length > 0 ? scenarios : activeScen ? [activeScen] : [];
     return list.slice(0, 10).map((s) => {
       const sp = buildParamsFromStudioScenario(s, catalog);
-      const cRec = catalog?.data[String(sp.targetYear)] ?? activeCostRec;
-      return { sp, res: runQuarterHourSimulation(aligned, sp, cRec) };
+      const cRec = catalog.data[String(sp.targetYear)];
+      return { sp, res: runQuarterHourSimulation(genSeries, netzlastMwh, sp, cRec) };
     });
-  }, [aligned, scenarios, activeScen, catalog, activeCostRec]);
+  }, [genSeries, netzlastMwh, scenarios, activeScen, catalog]);
 
   useEffect(() => {
     if (sim) setTsStart(sim.dunkelflauteStartIdx);
   }, [sim?.dunkelflauteStartIdx]);
 
   const tooltip = useMemo(() => {
-    if (!hover || !sim || !aligned || !rldc) return null;
+    if (!hover || !sim || !genSeries || !rldc || tab === "csv") return null;
     const pw = hover.w - M.left - M.right;
     const ph = hover.h - M.top - M.bottom;
     if (hover.x < M.left || hover.x > M.left + pw || hover.y < M.top || hover.y > M.top + ph) return null;
@@ -125,7 +134,7 @@ export default function DunkelflauteView({
     if (tab === "rldc") {
       const i = Math.max(0, Math.min(sim.count - 1, Math.round(rel * (sim.count - 1))));
       return {
-        title: "RLDC: " + f1.format((i / Math.max(1, sim.count - 1)) * 100) + " % der Jahreszeit",
+        title: "RLDC: " + f1.format((i / Math.max(1, sim.count - 1)) * 100) + " % der Zeit",
         rows: [
           ["Vor Flexibilisierung", f1.format(rldc.before[i]) + " GW", "#cbd5e1"],
           ["Nach Batterie, PHS, DSM & H2", f1.format(rldc.after[i]) + " GW", "#60a5fa"],
@@ -138,9 +147,9 @@ export default function DunkelflauteView({
       const i = Math.max(s0, Math.min(s0 + win - 1, s0 + Math.round(rel * Math.max(1, win - 1))));
       const r = (sim.resAfterFlex[i] * 4) / 1000;
       return {
-        title: formatDate(new Date(aligned.starts[i])),
+        title: formatDate(new Date(genSeries.starts[i])),
         rows: [
-          ["Skalierte Last (inkl. DSM)", f1.format((sim.demandArr[i] * 4) / 1000) + " GW", "#f8fafc"],
+          ["Netzlast (inkl. DSM)", f1.format((sim.demandArr[i] * 4) / 1000) + " GW", "#f8fafc"],
           ["EE-Einspeisung", f1.format((sim.eeRawArr[i] * 4) / 1000) + " GW", "#4ade80"],
           r >= 0 ? ["Ungedecktes Rest-Defizit", f1.format(r) + " GW", "#fb923c"] : ["Abregelung", f1.format(-r) + " GW", "#facc15"],
           ["SoC Batterie / H2-Kaverne", f1.format(sim.batterySocPct[i]) + " % / " + f1.format(sim.h2SocPct[i]) + " %", "#60a5fa"],
@@ -153,17 +162,17 @@ export default function DunkelflauteView({
       title: c.sp.name,
       rows: [
         ["Nutzbarer EE-Anteil", f1.format(c.res.usableEeSharePct) + " %", "#4ade80"],
-        ["Speicherkosten (CAPEX+OPEX)", f2.format(c.res.costs.totalStorageAnnualBnEur) + " Mrd. €/a", "#c084fc"],
-        ["Rest-Backup-Spitze", f1.format(c.res.peakBackupGw) + " GW", "#fb923c"],
-        ["Max. Dunkelflauten-Dauer", f1.format(c.res.maxConsecutiveDeficitHours) + " h", "#93c5fd"],
+        ["Speicherkosten (CSV)", f2.format(c.res.costs.totalStorageAnnualBnEur) + " Mrd. €/a", "#c084fc"],
+        ["Ungedeckte Spitze", f1.format(c.res.peakBackupGw) + " GW", "#fb923c"],
       ],
     };
-  }, [hover, sim, aligned, rldc, tab, tsStart, allCompareList]);
+  }, [hover, sim, genSeries, rldc, tab, tsStart, allCompareList]);
 
   useEffect(() => {
+    if (tab === "csv") return;
     const canvas = canvasRef.current;
     const wrap = wrapRef.current;
-    if (!canvas || !wrap || !sim || !aligned || !rldc) return;
+    if (!canvas || !wrap || !sim || !genSeries || !rldc) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
@@ -278,8 +287,8 @@ export default function DunkelflauteView({
         ctx.fillStyle = "#64748b";
         ctx.textAlign = "center";
         const step = Math.max(1, Math.floor(win / 7));
-        for (let i = s0; i < s0 + win; i += step) ctx.fillText(shortDate(new Date(aligned.starts[i])), xPos(i), M.top + ph + 20);
-      } else {
+        for (let i = s0; i < s0 + win; i += step) ctx.fillText(shortDate(new Date(genSeries.starts[i])), xPos(i), M.top + ph + 20);
+      } else if (tab === "comparison") {
         const slot = pw / Math.max(1, allCompareList.length);
         const bw = Math.min(64, slot * 0.54);
         const yPos = (v: number) => M.top + ((105 - v) / 105) * ph;
@@ -301,7 +310,7 @@ export default function DunkelflauteView({
           const val = Math.min(100, c.res.usableEeSharePct);
           const cx = M.left + (i + 0.5) * slot;
           const top = yPos(val);
-          const isCur = c.sp.id === params.id;
+          const isCur = c.sp.id === params?.id;
           ctx.fillStyle = val >= 79.95 ? "#16a34a" : isCur ? "#2563eb" : "#94a3b8";
           ctx.fillRect(cx - bw / 2, top, bw, yPos(0) - top);
           ctx.fillStyle = "#0f172a";
@@ -321,17 +330,11 @@ export default function DunkelflauteView({
     ro.observe(wrap);
     draw();
     return () => ro.disconnect();
-  }, [tab, sim, aligned, rldc, tsStart, allCompareList, params.id]);
+  }, [tab, sim, genSeries, rldc, tsStart, allCompareList, params?.id]);
 
-  if (!activeScen) {
-    return (
-      <div style={{ padding: 24 }}>
-        <ScenarioBadge scenario={activeScen} onEditInStudio={onEditInStudio} />
-      </div>
-    );
-  }
-  if (loading) return <div style={{ padding: 24 }}>Lade Zeitreihen &amp; PyPSA-Kosten …</div>;
-  if (!raw || !aligned || !sim) return <div style={{ padding: 24 }}>Noch keine SMARD-Daten in DuckDB geladen.</div>;
+  if (errorMsg) return <div style={{ padding: 24, color: "#dc2626", fontWeight: 600 }}>Datenfehler: {errorMsg}</div>;
+  if (!activeScen) return <div style={{ padding: 24 }}><ScenarioBadge scenario={activeScen} onEditInStudio={onEditInStudio} /></div>;
+  if (!catalog || !sim || !params || !activeCostRec || !genSeries) return <div style={{ padding: 24 }}>Lade Original-CSVs (Kosten, Netzlast &amp; SMARD) …</div>;
 
   const goal = sim.usableEeSharePct >= 79.95;
 
@@ -343,23 +346,27 @@ export default function DunkelflauteView({
           <ScenarioBadge scenario={activeScen} onEditInStudio={onEditInStudio} />
         </div>
 
-        <select
-          value={String(effYear)}
-          onChange={(e) => setYearFilter(e.target.value === "all" ? "all" : Number(e.target.value))}
-          style={{ padding: "5px 10px", borderRadius: 6, border: "1px solid #cbd5e1", fontWeight: 700, fontSize: 12 }}
-        >
-          {validYears.map((y) => (
-            <option key={y} value={y}>Wetterbasis {y}</option>
-          ))}
-          <option value="all">Mehrjahres-Stresstest ({validYears[0]}–{validYears[validYears.length - 1]})</option>
-        </select>
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <span style={{ fontSize: 11.5, color: "#475569", background: "#f1f5f9", padding: "4px 9px", borderRadius: 6 }}>
+            Kosten-CSV: <strong>{activeCostRec.csvFile}</strong>
+          </span>
+          <select
+            value={genSeries.weatherYear}
+            onChange={(e) => setWeatherYear(Number(e.target.value))}
+            style={{ padding: "5px 10px", borderRadius: 6, border: "1px solid #cbd5e1", fontWeight: 700, fontSize: 12 }}
+          >
+            {validYears.map((y) => (
+              <option key={y} value={y}>Wetterjahr {y}</option>
+            ))}
+          </select>
+        </div>
       </div>
 
       <div style={{ display: "grid", gridTemplateColumns: "repeat(6, 1fr)", gap: 10, flexShrink: 0 }}>
         <div style={{ ...CARD, background: goal ? "#f0fdf4" : "#eff6ff", borderColor: goal ? "#bbf7d0" : "#bfdbfe" }}>
           <div style={{ fontSize: 11, color: "#475569" }}>Nutzbarer EE-Anteil</div>
           <div style={{ fontSize: 19, fontWeight: 800, color: goal ? "#16a34a" : "#1d4ed8" }}>{f1.format(sim.usableEeSharePct)} %</div>
-          <div style={{ fontSize: 10.5, color: "#64748b" }}>Rest-CO2: {f1.format(sim.co2MioTons)} Mio. t</div>
+          <div style={{ fontSize: 10.5, color: "#64748b" }}>Verbrauch: {f1.format(sim.totalDemandTwh)} TWh</div>
         </div>
         <div style={CARD}>
           <div style={{ fontSize: 11, color: "#64748b" }}>Abregelung</div>
@@ -373,14 +380,8 @@ export default function DunkelflauteView({
           </div>
           <div style={{ fontSize: 10.5, color: "#64748b" }}>Bat {f1.format(sim.batteryDischargedTwh)} · H2 {f1.format(sim.h2ReconvertedTwh)}</div>
         </div>
-        <div
-          onClick={() => {
-            setTab("timeseries");
-            setTsStart(Math.max(0, sim.peakBackupIdx - 336));
-          }}
-          style={{ ...CARD, cursor: "pointer" }}
-        >
-          <div style={{ fontSize: 11, color: "#64748b" }}>Rest-Backup-Spitze (t_Peak)</div>
+        <div onClick={() => { setTab("timeseries"); setTsStart(Math.max(0, sim.peakBackupIdx - 336)); }} style={{ ...CARD, cursor: "pointer" }}>
+          <div style={{ fontSize: 11, color: "#64748b" }}>Ungedeckte Spitze (t_Peak)</div>
           <div style={{ fontSize: 19, fontWeight: 800, color: sim.peakBackupGw > 0 ? "#dc2626" : "#16a34a" }}>{f1.format(sim.peakBackupGw)} GW</div>
           <div style={{ fontSize: 10.5, color: "#64748b" }}>{sim.peakBackupGw > 0 ? formatDate(new Date(sim.peakBackupTimestampMs)) : "Vollständig gedeckt"}</div>
         </div>
@@ -390,19 +391,19 @@ export default function DunkelflauteView({
           <div style={{ fontSize: 10.5, color: "#64748b" }}>Max. Folge: {f1.format(sim.maxConsecutiveDeficitHours)} h</div>
         </div>
         <div style={{ ...CARD, background: "#f5f3ff", borderColor: "#ddd6fe" }}>
-          <div style={{ fontSize: 11, color: "#6d28d9" }}>Speicherkosten (PyPSA)</div>
+          <div style={{ fontSize: 11, color: "#6d28d9" }}>Speicherkosten ({params.targetYear})</div>
           <div style={{ fontSize: 19, fontWeight: 800, color: "#5b21b6" }}>{f2.format(sim.costs.totalStorageAnnualBnEur)} Mrd. €/a</div>
           <div style={{ fontSize: 10.5, color: "#64748b" }}>CAPEX {f2.format(sim.costs.capexAnnualBnEur)} · OPEX {f2.format(sim.costs.opexAnnualBnEur)}</div>
         </div>
       </div>
 
-      {/* Vollbreiter Graph ohne Regler */}
       <div style={{ ...CARD, flex: 1, minHeight: 165, display: "flex", flexDirection: "column", gap: 8, overflow: "hidden" }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", flexShrink: 0 }}>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
             <button type="button" onClick={() => setTab("rldc")} style={tab === "rldc" ? TAB : BTN}>Geordnete Jahresdauerlinie (RLDC)</button>
             <button type="button" onClick={() => setTab("timeseries")} style={tab === "timeseries" ? TAB : BTN}>15-Min-Zeitreihe &amp; Dunkelflaute</button>
             <button type="button" onClick={() => setTab("comparison")} style={tab === "comparison" ? TAB : BTN}>Szenariovergleich (% &amp; Mrd. €)</button>
+            <button type="button" onClick={() => setTab("csv")} style={tab === "csv" ? TAB : BTN}>Geladene Kosten-CSV ({activeCostRec.csvFile})</button>
           </div>
           {tab === "timeseries" && (
             <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
@@ -413,34 +414,62 @@ export default function DunkelflauteView({
           )}
         </div>
 
-        <div
-          ref={wrapRef}
-          onMouseMove={(e: ReactMouseEvent<HTMLDivElement>) => {
-            const r = wrapRef.current?.getBoundingClientRect();
-            if (r) setHover({ x: e.clientX - r.left, y: e.clientY - r.top, w: r.width, h: r.height });
-          }}
-          onMouseLeave={() => setHover(null)}
-          style={{ position: "relative", flex: 1, minHeight: 0, cursor: "crosshair" }}
-        >
-          <canvas ref={canvasRef} style={{ width: "100%", height: "100%", display: "block" }} />
-          {tooltip && hover && (
-            <div style={{ position: "absolute", top: Math.max(8, Math.min(hover.y - 12, 160)), left: hover.x > hover.w * 0.56 ? Math.max(8, hover.x - 275) : hover.x + 14, width: 265, background: "rgba(15,23,42,0.96)", color: "#f8fafc", borderRadius: 8, padding: "9px 12px", pointerEvents: "none" }}>
-              <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 4 }}>{tooltip.title}</div>
-              {tooltip.rows.map(([label, value, color]) => (
-                <div key={label} style={{ display: "flex", justifyContent: "space-between", gap: 8, fontSize: 11, marginBottom: 2 }}>
-                  <span style={{ color: "#cbd5e1" }}>{label}</span>
-                  <strong style={{ color }}>{value}</strong>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+        {tab === "csv" ? (
+          <div style={{ flex: 1, overflowY: "auto" }}>
+            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 11.5 }}>
+              <thead>
+                <tr style={{ borderBottom: "2px solid #e2e8f0", textAlign: "left", color: "#475569", position: "sticky", top: 0, background: "#fff" }}>
+                  <th style={{ padding: 5 }}>Technology</th>
+                  <th style={{ padding: 5 }}>Parameter</th>
+                  <th style={{ padding: 5 }}>Value</th>
+                  <th style={{ padding: 5 }}>Unit</th>
+                  <th style={{ padding: 5 }}>Status</th>
+                  <th style={{ padding: 5 }}>Formula Hint</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(activeCostRec.rows || []).map((row, idx) => (
+                  <tr key={idx} style={{ borderBottom: "1px solid #f1f5f9" }}>
+                    <td style={{ padding: 5, fontWeight: 600 }}>{row.technology}</td>
+                    <td style={{ padding: 5 }}>{row.parameter}</td>
+                    <td style={{ padding: 5, fontWeight: 700, color: "#1d4ed8" }}>{row.value.toLocaleString("de-DE", { maximumFractionDigits: 4 })}</td>
+                    <td style={{ padding: 5, color: "#64748b" }}>{row.unit}</td>
+                    <td style={{ padding: 5 }}>{row.software_status}</td>
+                    <td style={{ padding: 5, color: "#475569", fontSize: 10.5 }}>{row.formula_hint}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div
+            ref={wrapRef}
+            onMouseMove={(e: ReactMouseEvent<HTMLDivElement>) => {
+              const r = wrapRef.current?.getBoundingClientRect();
+              if (r) setHover({ x: e.clientX - r.left, y: e.clientY - r.top, w: r.width, h: r.height });
+            }}
+            onMouseLeave={() => setHover(null)}
+            style={{ position: "relative", flex: 1, minHeight: 0, cursor: "crosshair" }}
+          >
+            <canvas ref={canvasRef} style={{ width: "100%", height: "100%", display: "block" }} />
+            {tooltip && hover && (
+              <div style={{ position: "absolute", top: Math.max(8, Math.min(hover.y - 12, 160)), left: hover.x > hover.w * 0.56 ? Math.max(8, hover.x - 275) : hover.x + 14, width: 265, background: "rgba(15,23,42,0.96)", color: "#f8fafc", borderRadius: 8, padding: "9px 12px", pointerEvents: "none" }}>
+                <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 4 }}>{tooltip.title}</div>
+                {tooltip.rows.map(([label, value, color]) => (
+                  <div key={label} style={{ display: "flex", justifyContent: "space-between", gap: 8, fontSize: 11, marginBottom: 2 }}>
+                    <span style={{ color: "#cbd5e1" }}>{label}</span>
+                    <strong style={{ color }}>{value}</strong>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
-      {/* Nur-Lese-Übersicht der Parameter & Jahreskosten aus dem Szenario-Studio */}
       <div style={{ ...CARD, display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: "6px 16px", fontSize: 11.5, color: "#334155", flexShrink: 0 }}>
-        <span><strong style={{ color: "#6d28d9" }}>Studio-Parameter:</strong> Mix {f1.format(params.utilityBatterySharePct)}/{f1.format(params.homeBatterySharePct)} % · Bat {f0.format(params.batteryCapGwh)} GWh ({f0.format(params.batteryPowerGw)} GW) · PHS {f0.format(params.phsCapGwh)} GWh · H2 {f0.format(params.h2CapTwh)} TWh (GuD {f0.format(params.h2ReconversionGw)} GW) · DSM {f0.format(params.dsmSharePct)} % ({f0.format(params.dsmWindowHours)} h) · WACC {f1.format(params.waccPct)} %</span>
-        <span><strong>Kosten/a:</strong> Bat {f0.format(sim.costs.batteryAnnualMioEur)} · PHS {f0.format(sim.costs.phsAnnualMioEur)} · PtG {f0.format(sim.costs.electrolysisAnnualMioEur)} · Kav {f0.format(sim.costs.h2CavernAnnualMioEur)} · GuD {f0.format(sim.costs.h2GuDAnnualMioEur)} Mio. €</span>
+        <span><strong style={{ color: "#6d28d9" }}>Batterie-Mix ({params.targetYear}):</strong> {f1.format(params.utilityBatterySharePct)} % Groß / {f1.format(params.homeBatterySharePct)} % Heim ({f2.format(sim.batteryMix.invPowerEurKw)} €/kW · {f2.format(sim.batteryMix.invEnergyEurKwh)} €/kWh · RTE {f1.format(sim.batteryMix.etaRteAc * 100)} %)</span>
+        <span><strong>Speicherkosten/a (CSV):</strong> Bat {f0.format(sim.costs.batteryAnnualMioEur)} · PHS {f0.format(sim.costs.phsAnnualMioEur)} · PtG {f0.format(sim.costs.electrolysisAnnualMioEur)} · Kav {f0.format(sim.costs.h2CavernAnnualMioEur)} · GuD {f0.format(sim.costs.h2GuDAnnualMioEur)} Mio. €</span>
       </div>
     </div>
   );
