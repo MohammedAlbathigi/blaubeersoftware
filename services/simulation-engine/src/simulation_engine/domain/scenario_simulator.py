@@ -3,6 +3,8 @@ import math
 import numpy as np
 import polars as pl
 from pydantic import BaseModel
+from typing import Literal
+from simulation_engine.domain.verbrauch_service import get_profile
 from simulation_engine.config import DATA_DIR, RAW_DIR
 from simulation_engine.database.db_manager import get_db
 from simulation_engine.domain.generation_ms4 import (
@@ -22,6 +24,11 @@ class ScenarioInput(BaseModel):
     weather_year: int = 2023
     is_preset: bool = False
     justification: str = ""
+    # CSV-Modus nur aktiv, wenn ein Verbrauchsszenario ausgewaehlt ist.
+    verbrauch_szenario: Literal["Min", "Mittel", "Max"] | None = None
+    verbrauch_basisjahr: int | None = None
+    verbrauch_ev_anteil: float | None = None
+    verbrauch_flex_anteil: float | None = None
     base_demand_twh: float = 520.0
     ev_millions: float = 12.0
     heat_pumps_millions: float = 5.5
@@ -156,6 +163,29 @@ def _load_real_netzlast_profile() -> np.ndarray:
     return arr
 
 
+def _load_csv_scenario_demand(p: ScenarioInput, starts: np.ndarray):
+    """Use the prepared load profile without further scaling, DSM or sector additions."""
+    basis = p.weather_year if p.verbrauch_basisjahr is None else p.verbrauch_basisjahr
+    if basis != p.weather_year:
+        raise ValueError("CSV-Modus: Verbrauchsbasisjahr und Wetterjahr muessen uebereinstimmen.")
+    profile = get_profile(
+        p.target_year, basis, p.verbrauch_szenario,
+        ev_share=p.verbrauch_ev_anteil, flex_share=p.verbrauch_flex_anteil,
+    )
+    demand = np.asarray(profile["gesamt_mwh"], dtype=np.float64)
+    # The existing generation importer uses naive calendar timestamps (epoch ms).
+    # The demand CSVs currently use row order, not verified timestamps.
+    start = int(np.datetime64(f"{basis}-01-01T00:00:00", "ms").astype(np.int64))
+    stop = int(np.datetime64(f"{basis + 1}-01-01T00:00:00", "ms").astype(np.int64))
+    expected = np.arange(start, stop, 900_000, dtype=np.int64)
+    if len(demand) != len(expected) or not np.array_equal(starts, expected):
+        raise ValueError("CSV-Modus: Erzeugungszeitachse unvollstaendig oder nicht im gleichen 15-Minuten-Raster. Keine automatische Kuerzung/Auffuellung.")
+    info = dict(profile["kennzahlen"])
+    info["modus"] = "csv"
+    info["dsm_aktiv"] = False
+    return demand, info
+
+
 def simulate_scenario_15min(p: ScenarioInput) -> dict:
     dt = 0.25
 
@@ -204,48 +234,53 @@ def simulate_scenario_15min(p: ScenarioInput) -> dict:
     ee_raw = gen_df["ee_total_mwh"].to_numpy()
     n = len(ee_raw)
 
-    # 3. Echte 15-Min-Netzlast aus 01_Netzlast.csv skaliert auf Szenario-Verbrauch + Water-Filling DSM
-    raw_load_prof = _load_real_netzlast_profile()
-    if len(raw_load_prof) >= n:
-        load_slice = raw_load_prof[:n]
+    # 3. Verbrauch: CSV-Modus (optional) oder unveraendertes bisheriges Modell.
+    verbrauch_info = None
+    if p.verbrauch_szenario is not None:
+        demand, verbrauch_info = _load_csv_scenario_demand(p, starts)
     else:
-        # Schalttag (35.136 vs. 35.040): letzten Tag sauber anfuegen
-        extra = raw_load_prof[-(n - len(raw_load_prof)) :]
-        load_slice = np.concatenate([raw_load_prof, extra])
-    load_norm = load_slice / float(np.sum(load_slice))
+        # 3. Echte 15-Min-Netzlast aus 01_Netzlast.csv skaliert auf Szenario-Verbrauch + Water-Filling DSM
+        raw_load_prof = _load_real_netzlast_profile()
+        if len(raw_load_prof) >= n:
+            load_slice = raw_load_prof[:n]
+        else:
+            # Schalttag (35.136 vs. 35.040): letzten Tag sauber anfuegen
+            extra = raw_load_prof[-(n - len(raw_load_prof)) :]
+            load_slice = np.concatenate([raw_load_prof, extra])
+        load_norm = load_slice / float(np.sum(load_slice))
 
-    total_demand_twh = p.base_demand_twh + p.ev_millions * 2.6 + p.heat_pumps_millions * 4.5 + p.electrolysis_twh
-    total_mwh = total_demand_twh * 1e6
+        total_demand_twh = p.base_demand_twh + p.ev_millions * 2.6 + p.heat_pumps_millions * 4.5 + p.electrolysis_twh
+        total_mwh = total_demand_twh * 1e6
 
-    sec_share = max(0.05, min(0.65, p.sector_coupling_share_pct / 100.0))
-    dsm_frac = max(0.0, min(0.9, p.dsm_share_pct / 100.0))
-    classic_load = load_norm * (total_mwh * (1.0 - sec_share))
+        sec_share = max(0.05, min(0.65, p.sector_coupling_share_pct / 100.0))
+        dsm_frac = max(0.0, min(0.9, p.dsm_share_pct / 100.0))
+        classic_load = load_norm * (total_mwh * (1.0 - sec_share))
 
-    hours = ((starts / 3600000.0) % 24.0)
-    months = ((starts / (86400000.0 * 30.4375)) % 12.0)
-    sec_w = (1.0 + 0.55 * np.cos((months - 0.5) / 12.0 * 2.0 * np.pi)) * (1.0 + 0.45 * np.exp(-((hours - 18.5) / 2.8) ** 2))
-    sec_profile = (sec_w / np.sum(sec_w)) * (total_mwh * sec_share)
+        hours = ((starts / 3600000.0) % 24.0)
+        months = ((starts / (86400000.0 * 30.4375)) % 12.0)
+        sec_w = (1.0 + 0.55 * np.cos((months - 0.5) / 12.0 * 2.0 * np.pi)) * (1.0 + 0.45 * np.exp(-((hours - 18.5) / 2.8) ** 2))
+        sec_profile = (sec_w / np.sum(sec_w)) * (total_mwh * sec_share)
 
-    fixed_load = classic_load + sec_profile * (1.0 - dsm_frac)
-    flex_pool = sec_profile * dsm_frac
-    demand = np.copy(fixed_load)
+        fixed_load = classic_load + sec_profile * (1.0 - dsm_frac)
+        flex_pool = sec_profile * dsm_frac
+        demand = np.copy(fixed_load)
 
-    block_q = max(4, int(round(p.dsm_window_hours * 4)))
-    for s0 in range(0, n, block_q):
-        s1 = min(n, s0 + block_q)
-        b_flex = float(np.sum(flex_pool[s0:s1]))
-        if b_flex > 0:
-            shifted = b_flex * p.dsm_rebound_factor
-            r_seg = fixed_load[s0:s1] - ee_raw[s0:s1]
-            lo_w = float(np.min(r_seg))
-            hi_w = float(np.max(r_seg)) + shifted / max(1, s1 - s0) + 1.0
-            for _ in range(14):
-                mid_w = 0.5 * (lo_w + hi_w)
-                if float(np.sum(np.maximum(0.0, mid_w - r_seg))) < shifted:
-                    lo_w = mid_w
-                else:
-                    hi_w = mid_w
-            demand[s0:s1] += np.maximum(0.0, hi_w - r_seg)
+        block_q = max(4, int(round(p.dsm_window_hours * 4)))
+        for s0 in range(0, n, block_q):
+            s1 = min(n, s0 + block_q)
+            b_flex = float(np.sum(flex_pool[s0:s1]))
+            if b_flex > 0:
+                shifted = b_flex * p.dsm_rebound_factor
+                r_seg = fixed_load[s0:s1] - ee_raw[s0:s1]
+                lo_w = float(np.min(r_seg))
+                hi_w = float(np.max(r_seg)) + shifted / max(1, s1 - s0) + 1.0
+                for _ in range(14):
+                    mid_w = 0.5 * (lo_w + hi_w)
+                    if float(np.sum(np.maximum(0.0, mid_w - r_seg))) < shifted:
+                        lo_w = mid_w
+                    else:
+                        hi_w = mid_w
+                demand[s0:s1] += np.maximum(0.0, hi_w - r_seg)
 
     # 4. Speicher-Kaskade exakt nach Dokument 1.pdf & CSV-Wirkungsgraden (ohne fossilen Fallback!)
     bat_max = p.battery_gwh * 1000.0
@@ -355,6 +390,7 @@ def simulate_scenario_15min(p: ScenarioInput) -> dict:
     economy_score = max(10.0, min(100.0, 100.0 - total_cost_bn * 1.4))
 
     return {
+        **({"verbrauch": verbrauch_info} if verbrauch_info is not None else {}),
         "total_demand_twh": round(total_actual_mwh / 1e6, 1),
         "ee_share_pct": round(ee_share_pct, 1),
         "curtailment_twh": round(curt / 1e6, 1),
@@ -428,3 +464,4 @@ def delete_scenario_by_id(scenario_id: str) -> None:
     snap = SCENARIOS_DIR / (scenario_id + ".json")
     if snap.exists():
         snap.unlink()
+
