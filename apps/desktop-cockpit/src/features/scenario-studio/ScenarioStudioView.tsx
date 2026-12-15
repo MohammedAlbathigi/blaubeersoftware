@@ -8,6 +8,20 @@ import {
   type StorageCostCatalog,
 } from "../dunkelflaute/dunkelflauteModel";
 
+type VerbrauchSzenario = "Min" | "Mittel" | "Max";
+
+type VerbrauchKennzahlen = {
+  zieljahr: number;
+  basisjahr: number;
+  szenario: VerbrauchSzenario;
+  intervalle: number;
+  gesamt_twh: number;
+  ev_anteil: number;
+  flex_anteil: number;
+  lastspitze_gw: number;
+  zeitstempel_geprueft: boolean;
+};
+
 export type ScenarioParams = {
   scenario_id: string;
   name: string;
@@ -15,6 +29,10 @@ export type ScenarioParams = {
   weather_year: number;
   is_preset: boolean;
   justification: string;
+  verbrauch_szenario?: VerbrauchSzenario | null;
+  verbrauch_basisjahr?: number | null;
+  verbrauch_ev_anteil?: number | null;
+  verbrauch_flex_anteil?: number | null;
   base_demand_twh: number;
   ev_millions: number;
   heat_pumps_millions: number;
@@ -46,6 +64,7 @@ export type ScenarioParams = {
 };
 
 export type ScenarioResult = {
+  verbrauch?: VerbrauchKennzahlen & { modus: "csv"; dsm_aktiv: boolean };
   total_demand_twh: number;
   ee_share_pct: number;
   curtailment_twh: number;
@@ -133,13 +152,48 @@ export default function ScenarioStudioView({
   const [csvNote, setCsvNote] = useState<string>("");
   const [isDirty, setIsDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const [weatherYearsConfirmed, setWeatherYearsConfirmed] = useState(false);
+  const [verbrauchData, setVerbrauchData] = useState<{ year: number; rows: VerbrauchKennzahlen[] } | null>(null);
+  const [verbrauchError, setVerbrauchError] = useState("");
+  const [verbrauchLoading, setVerbrauchLoading] = useState(false);
+  const csvMode = draft?.verbrauch_szenario != null;
+  const csvTarget = csvMode ? draft?.target_year : undefined;
+
+  // Load the checked annual values and default EV fractions from the Python service.
+  // No separate demand scaling or duplicate annual target table in the renderer.
+  useEffect(() => {
+    setVerbrauchData(null);
+    setVerbrauchError("");
+    if (csvTarget === undefined) {
+      setVerbrauchLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setVerbrauchLoading(true);
+    fetch(engineUrl + "/verbrauch/validierung?zieljahr=" + csvTarget, { signal: controller.signal })
+      .then(async (res) => {
+        const data = await res.json();
+        if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : "HTTP " + res.status);
+        if (data.zieljahr !== csvTarget || !Array.isArray(data.szenarien) || data.szenarien.length !== 33) {
+          throw new Error("33 Verbrauchsszenarien erwartet.");
+        }
+        if (!controller.signal.aborted) setVerbrauchData({ year: csvTarget, rows: data.szenarien });
+      })
+      .catch((err) => { if (!controller.signal.aborted) setVerbrauchError(String(err)); })
+      .finally(() => { if (!controller.signal.aborted) setVerbrauchLoading(false); });
+    return () => controller.abort();
+  }, [engineUrl, csvTarget]);
 
   useEffect(() => {
     fetch(engineUrl + "/ms4/evaluate?scenario_id=mittel_2030")
       .then((r) => r.json())
       .then((d) => {
         if (d.scenarios) setStudyTargets(d.scenarios);
-        if (d.available_weather_years?.length) setWeatherYears(d.available_weather_years);
+        if (Array.isArray(d.available_weather_years) && d.available_weather_years.length) {
+          setWeatherYears(d.available_weather_years);
+          setWeatherYearsConfirmed(true);
+        }
       })
       .catch(() => {});
 
@@ -153,6 +207,7 @@ export default function ScenarioStudioView({
       setDraft({ ...activeRecord.params });
       setLiveResult(activeRecord.result);
       setIsDirty(false);
+      setSaveError("");
     }
   }, [activeRecord?.params.scenario_id, activeRecord]);
 
@@ -166,9 +221,58 @@ export default function ScenarioStudioView({
   const availableCostYears = costCatalog.years;
   const cYear = snapToCostYear(draft.target_year, availableCostYears);
   const costRec = costCatalog.data[String(cYear)];
+  const csvCostYears = availableCostYears.filter((y) => y === 2030 || y === 2045);
+  const csvWeatherYears = weatherYears.filter((y) => y >= 2015 && y <= 2025);
+  const basisYear = draft.verbrauch_basisjahr ?? draft.weather_year;
+  const csvKennzahlen = csvMode && verbrauchData?.year === draft.target_year
+    ? verbrauchData.rows.find((row) => row.basisjahr === basisYear && row.szenario === draft.verbrauch_szenario)
+    : undefined;
+  const evShare = draft.verbrauch_ev_anteil ?? csvKennzahlen?.ev_anteil;
+  const flexShare = draft.verbrauch_flex_anteil ?? csvKennzahlen?.flex_anteil;
+  const csvReady = !!csvKennzahlen && !verbrauchLoading && !verbrauchError
+    && weatherYearsConfirmed && csvWeatherYears.includes(basisYear)
+    && basisYear === draft.weather_year && csvCostYears.includes(draft.target_year)
+    && evShare !== undefined && Number.isFinite(evShare) && evShare >= 0 && evShare <= 1
+    && flexShare !== undefined && Number.isFinite(flexShare) && flexShare >= 0 && flexShare <= 1;
+  const csvEvTwh = csvKennzahlen && evShare !== undefined ? csvKennzahlen.gesamt_twh * evShare : undefined;
+  const selectableStudyTargets = csvMode
+    ? studyTargets.filter((st) => st.target_year === draft.target_year)
+    : studyTargets;
 
   const update = <K extends keyof ScenarioParams>(key: K, val: ScenarioParams[K]) => {
     setDraft((prev) => (prev ? { ...prev, [key]: val } : prev));
+    setIsDirty(true);
+  };
+
+  const handleVerbrauchModeChange = (mode: string) => {
+    setSaveError("");
+    if (mode === "legacy") {
+      setDraft((prev) => prev ? { ...prev, verbrauch_szenario: null, verbrauch_basisjahr: null,
+        verbrauch_ev_anteil: null, verbrauch_flex_anteil: null } : prev);
+    } else {
+      const yr = csvCostYears.includes(draft.target_year) ? draft.target_year : csvCostYears[0];
+      if (yr === undefined) return;
+      const basis = csvWeatherYears.includes(draft.weather_year) ? draft.weather_year : (csvWeatherYears[0] ?? 2025);
+      const util = costCatalog.data[String(yr)].defaultUtilitySharePct;
+      setDraft((prev) => prev ? {
+        ...prev, target_year: yr, weather_year: basis, verbrauch_basisjahr: basis,
+        verbrauch_szenario: "Mittel", verbrauch_ev_anteil: null, verbrauch_flex_anteil: null,
+        ...(yr !== prev.target_year ? { utility_battery_share_pct: util,
+          home_battery_share_pct: Math.round((100 - util) * 10) / 10 } : {}),
+      } : prev);
+    }
+    setIsDirty(true);
+  };
+
+  const handleWeatherYearChange = (yr: number) => {
+    setDraft((prev) => prev ? { ...prev, weather_year: yr,
+      ...(csvMode ? { verbrauch_basisjahr: yr } : {}) } : prev);
+    setIsDirty(true);
+  };
+
+  const handleVerbrauchSzenarioChange = (scenario: VerbrauchSzenario) => {
+    setDraft((prev) => prev ? { ...prev, verbrauch_szenario: scenario,
+      verbrauch_ev_anteil: null, verbrauch_flex_anteil: null } : prev);
     setIsDirty(true);
   };
 
@@ -179,6 +283,7 @@ export default function ScenarioStudioView({
         ? {
             ...prev,
             target_year: yr,
+            ...(csvMode ? { verbrauch_ev_anteil: null, verbrauch_flex_anteil: null } : {}),
             utility_battery_share_pct: defaultUtil,
             home_battery_share_pct: Math.round((100 - defaultUtil) * 10) / 10,
           }
@@ -243,6 +348,8 @@ export default function ScenarioStudioView({
   };
 
   const handleSave = async () => {
+    if (csvMode && !csvReady) return;
+    setSaveError("");
     setSaving(true);
     try {
       const payload: ScenarioParams = {
@@ -256,11 +363,18 @@ export default function ScenarioStudioView({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
+      if (!res.ok) {
+        const body = await res.json().catch(() => null);
+        throw new Error(typeof body?.detail === "string" ? body.detail : "Simulation fehlgeschlagen (HTTP " + res.status + ").");
+      }
       const saved: ScenarioRecord = await res.json();
+      if (!saved.params || !saved.result) throw new Error("Ungültige Simulationsantwort.");
       setDraft(saved.params);
       setLiveResult(saved.result);
       setIsDirty(false);
       onScenarioSaved(saved);
+    } catch (err) {
+      setSaveError(String(err));
     } finally {
       setSaving(false);
     }
@@ -295,7 +409,8 @@ export default function ScenarioStudioView({
     (draft.reserve_gw * 1e6 * gudT.investment * (annuityFactor(wacc, gudT.lifetime) + gudT.FOM / 100)) / 1e6;
   const liveStorageBn = (batCostMio + phsCostMio + ptgCostMio + cavCostMio + gudCostMio) / 1000;
 
-  const estDemand = draft.base_demand_twh + draft.ev_millions * 2.6 + draft.heat_pumps_millions * 4.5 + draft.electrolysis_twh;
+  const estDemand = csvMode ? csvKennzahlen?.gesamt_twh
+    : draft.base_demand_twh + draft.ev_millions * 2.6 + draft.heat_pumps_millions * 4.5 + draft.electrolysis_twh;
   const r = liveResult;
 
   return (
@@ -325,7 +440,7 @@ export default function ScenarioStudioView({
           <button
             type="button"
             onClick={handleSave}
-            disabled={saving}
+            disabled={saving || (csvMode && !csvReady)}
             style={{ ...BTN, border: "none", background: isDirty ? "#2563eb" : "#0f172a", color: "#fff" }}
           >
             {saving ? "Simuliere …" : isDirty ? "▶ Simulieren & speichern" : "✓ Gespeichert"}
@@ -333,6 +448,12 @@ export default function ScenarioStudioView({
         </div>
       </div>
 
+      {saveError && (
+        <div role="alert" style={{ color: "#b91c1c", fontSize: 12, flexShrink: 0 }}>{saveError}</div>
+      )}
+      {csvMode && isDirty && (
+        <div style={{ color: "#475569", fontSize: 11.5, flexShrink: 0 }}>Ergebnisse oben: letzte gespeicherte Simulation. Entwurfswerte unten werden erst durch „Simulieren &amp; speichern“ übernommen.</div>
+      )}
       {csvNote && (
         <div style={{ background: "#dcfce7", color: "#166534", padding: "4px 12px", borderRadius: 6, fontSize: 11.5, fontWeight: 600, flexShrink: 0 }}>
           {csvNote}
@@ -355,7 +476,7 @@ export default function ScenarioStudioView({
         <div style={CARD}>
           <div style={{ fontSize: 11, color: "#475569" }}>Gesamtverbrauch</div>
           <div style={{ fontSize: 20, fontWeight: 800 }}>{fmt1(r.total_demand_twh)} TWh</div>
-          <div style={{ fontSize: 11, color: "#64748b" }}>Entwurf: {fmt1(estDemand)} TWh</div>
+          <div style={{ fontSize: 11, color: "#64748b" }}>Entwurf: {estDemand === undefined ? "–" : fmt1(estDemand) + " TWh"}</div>
         </div>
         <div style={CARD}>
           <div style={{ fontSize: 11, color: "#475569" }}>Ungedeckte Spitze</div>
@@ -388,19 +509,19 @@ export default function ScenarioStudioView({
                 onChange={(e) => handleTargetYearChange(Number(e.target.value))}
                 style={{ width: "100%", marginTop: 3, padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
               >
-                {availableCostYears.map((y) => (
+                {(csvMode ? csvCostYears : availableCostYears).map((y) => (
                   <option key={y} value={y}>{y} ({costCatalog.data[String(y)].csvFile})</option>
                 ))}
               </select>
             </label>
             <label style={{ fontSize: 11.5, color: "#475569" }}>
-              Wetterjahr
+              {csvMode ? "Wetter-/Verbrauchsbasisjahr" : "Wetterjahr"}
               <select
                 value={draft.weather_year}
-                onChange={(e) => update("weather_year", Number(e.target.value))}
+                onChange={(e) => handleWeatherYearChange(Number(e.target.value))}
                 style={{ width: "100%", marginTop: 3, padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}
               >
-                {weatherYears.map((y) => <option key={y} value={y}>{y}</option>)}
+                {(csvMode ? csvWeatherYears : weatherYears).map((y) => <option key={y} value={y}>{y}</option>)}
               </select>
             </label>
           </div>
@@ -408,26 +529,76 @@ export default function ScenarioStudioView({
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
             <div style={{ ...CARD, display: "flex", flexDirection: "column", gap: 6 }}>
               <strong style={{ fontSize: 12.5 }}>1. Verbrauch &amp; Sektorkopplung</strong>
-              <SliderRow label="Grundverbrauch" value={draft.base_demand_twh} min={420} max={620} step={5} unit="TWh" onChange={(v) => update("base_demand_twh", v)} />
-              <SliderRow label="Elektroautos" value={draft.ev_millions} min={1} max={42} step={0.5} unit="Mio." onChange={(v) => update("ev_millions", v)} />
-              <SliderRow label="Wärmepumpen" value={draft.heat_pumps_millions} min={1} max={18} step={0.5} unit="Mio." onChange={(v) => update("heat_pumps_millions", v)} />
-              <SliderRow label="Elektrolyse / Industrie-H2" value={draft.electrolysis_twh} min={0} max={250} step={5} unit="TWh" onChange={(v) => update("electrolysis_twh", v)} />
+              <label style={{ fontSize: 11.5, color: "#475569" }}>
+                Verbrauchsmodell
+                <select value={csvMode ? "csv" : "legacy"} onChange={(e) => handleVerbrauchModeChange(e.target.value)}
+                  style={{ width: "100%", marginTop: 3, padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}>
+                  <option value="legacy">Bisheriges Modell</option>
+                  <option value="csv" disabled={!csvCostYears.length}>Studienbasierte CSV-Zeitreihen</option>
+                </select>
+              </label>
+              {csvMode ? (
+                <>
+                  <label style={{ fontSize: 11.5, color: "#475569" }}>
+                    Verbrauchsszenario
+                    <select value={draft.verbrauch_szenario ?? "Mittel"} onChange={(e) => handleVerbrauchSzenarioChange(e.target.value as VerbrauchSzenario)}
+                      style={{ width: "100%", marginTop: 3, padding: "5px 8px", borderRadius: 6, border: "1px solid #cbd5e1" }}>
+                      <option value="Min">Min</option><option value="Mittel">Mittel</option><option value="Max">Max</option>
+                    </select>
+                  </label>
+                  <div style={{ fontSize: 11.5, color: "#475569" }}>Basisjahr: {basisYear} · Zieljahr: {draft.target_year} · 15 Minuten</div>
+                  {!weatherYearsConfirmed && <div style={{ fontSize: 11.5, color: "#b45309" }}>Verfügbare Wetterjahre noch nicht bestätigt. Gekoppelte Simulation erst nach Datenprüfung.</div>}
+                  {weatherYearsConfirmed && !csvWeatherYears.includes(basisYear) && <div style={{ fontSize: 11.5, color: "#b45309" }}>Für dieses Basisjahr fehlen passende Erzeugungsdaten. Bitte ein verfügbares Wetterjahr wählen.</div>}
+                  {verbrauchLoading && <div style={{ fontSize: 11.5 }}>Prüfe Verbrauchs-CSV …</div>}
+                  {verbrauchError && <div role="alert" style={{ color: "#b91c1c", fontSize: 11.5 }}>{verbrauchError}</div>}
+                  {csvKennzahlen && evShare !== undefined && flexShare !== undefined && csvEvTwh !== undefined && (
+                    <>
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5 }}>
+                        <strong>Gesamtverbrauch</strong><strong>{fmt2(csvKennzahlen.gesamt_twh)} TWh</strong>
+                      </div>
+                      <SliderRow label="EV-Anteil am Gesamtverbrauch" value={evShare * 100} min={0} max={100} step={0.01} unit="%" onChange={(v) => update("verbrauch_ev_anteil", v / 100)} />
+                      <SliderRow label="Flexibler EV-Anteil" value={flexShare * 100} min={0} max={100} step={1} unit="%" onChange={(v) => update("verbrauch_flex_anteil", v / 100)} />
+                      <button type="button" style={BTN} onClick={() => {
+                        setDraft((prev) => prev ? { ...prev, verbrauch_ev_anteil: null, verbrauch_flex_anteil: null } : prev);
+                        setIsDirty(true);
+                      }}>EV-Standardwerte aus CSV</button>
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 5, fontSize: 11.5 }}>
+                        <span>EV: <strong>{fmt2(csvEvTwh)} TWh</strong></span>
+                        <span>Rest: <strong>{fmt2(csvKennzahlen.gesamt_twh - csvEvTwh)} TWh</strong></span>
+                        <span>EV flexibel: <strong>{fmt2(csvEvTwh * flexShare)} TWh</strong></span>
+                        <span>EV unflexibel: <strong>{fmt2(csvEvTwh * (1 - flexShare))} TWh</strong></span>
+                        <span>Lastspitze: <strong>{fmt2(csvKennzahlen.lastspitze_gw)} GW</strong></span>
+                        <span>Intervalle: <strong>{fmt0(csvKennzahlen.intervalle)}</strong></span>
+                      </div>
+                      <div style={{ fontSize: 11, color: "#64748b" }}>Jahressumme und Anzahl geprüft. Zeitstempel-Zuordnung noch zu validieren.</div>
+                    </>
+                  )}
+                  <div style={{ fontSize: 11, color: "#64748b" }}>Keine zusätzliche Addition von EV, Wärmepumpen oder Industrie-H2. Wärmepumpenprofil folgt später; bis dahin keine separate Aufteilung. Keine Lastverschiebung im CSV-Modus.</div>
+                </>
+              ) : (
+                <>
+                  <SliderRow label="Grundverbrauch" value={draft.base_demand_twh} min={420} max={620} step={5} unit="TWh" onChange={(v) => update("base_demand_twh", v)} />
+                  <SliderRow label="Elektroautos" value={draft.ev_millions} min={1} max={42} step={0.5} unit="Mio." onChange={(v) => update("ev_millions", v)} />
+                  <SliderRow label="Wärmepumpen" value={draft.heat_pumps_millions} min={1} max={18} step={0.5} unit="Mio." onChange={(v) => update("heat_pumps_millions", v)} />
+                  <SliderRow label="Elektrolyse / Industrie-H2" value={draft.electrolysis_twh} min={0} max={250} step={5} unit="TWh" onChange={(v) => update("electrolysis_twh", v)} />
+                </>
+              )}
             </div>
 
             <div style={{ ...CARD, display: "flex", flexDirection: "column", gap: 6 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 4 }}>
                 <strong style={{ fontSize: 12.5 }}>2. Erneuerbare Energien</strong>
-                {studyTargets.length > 0 && (
+                {selectableStudyTargets.length > 0 && (
                   <select
                     value=""
                     onChange={(e) => {
-                      const found = studyTargets.find((st) => st.scenario_id === e.target.value);
+                      const found = selectableStudyTargets.find((st) => st.scenario_id === e.target.value);
                       if (found) applyStudyTarget(found);
                     }}
                     style={{ padding: "2px 6px", fontSize: 11, borderRadius: 5, border: "1px solid #93c5fd", background: "#eff6ff", color: "#1d4ed8", fontWeight: 600 }}
                   >
                     <option value="" disabled>Werte aus studienziele.csv …</option>
-                    {studyTargets.map((st) => (
+                    {selectableStudyTargets.map((st) => (
                       <option key={st.scenario_id} value={st.scenario_id}>{st.name}</option>
                     ))}
                   </select>
@@ -489,10 +660,16 @@ export default function ScenarioStudioView({
           <div style={{ ...CARD, display: "flex", flexDirection: "column", gap: 6 }}>
             <strong style={{ fontSize: 12.5 }}>5. Flexibilisierung (DSM) &amp; WACC</strong>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: 10 }}>
-              <SliderRow label="Sektorkopplung" value={num(draft.sector_coupling_share_pct, 24)} min={5} max={65} step={1} unit="%" onChange={(v) => update("sector_coupling_share_pct", v)} />
-              <SliderRow label="DSM-Anteil" value={num(draft.dsm_share_pct, 30)} min={0} max={90} step={5} unit="%" onChange={(v) => update("dsm_share_pct", v)} />
-              <SliderRow label="DSM-Fenster" value={num(draft.dsm_window_hours, 24)} min={1} max={24} step={1} unit="h" onChange={(v) => update("dsm_window_hours", v)} />
-              <SliderRow label="Rebound-Faktor" value={num(draft.dsm_rebound_factor, 1.0)} min={1.0} max={1.2} step={0.01} unit="" onChange={(v) => update("dsm_rebound_factor", v)} />
+              {csvMode ? (
+                <div style={{ gridColumn: "span 4", fontSize: 11.5, color: "#475569" }}>DSM ist im CSV-Modus deaktiviert. Flexible EV-Anteile sind nur Kennzahlen; WACC bleibt veränderbar.</div>
+              ) : (
+                <>
+                  <SliderRow label="Sektorkopplung" value={num(draft.sector_coupling_share_pct, 24)} min={5} max={65} step={1} unit="%" onChange={(v) => update("sector_coupling_share_pct", v)} />
+                  <SliderRow label="DSM-Anteil" value={num(draft.dsm_share_pct, 30)} min={0} max={90} step={5} unit="%" onChange={(v) => update("dsm_share_pct", v)} />
+                  <SliderRow label="DSM-Fenster" value={num(draft.dsm_window_hours, 24)} min={1} max={24} step={1} unit="h" onChange={(v) => update("dsm_window_hours", v)} />
+                  <SliderRow label="Rebound-Faktor" value={num(draft.dsm_rebound_factor, 1.0)} min={1.0} max={1.2} step={0.01} unit="" onChange={(v) => update("dsm_rebound_factor", v)} />
+                </>
+              )}
               <SliderRow label="WACC Zinssatz" value={num(draft.wacc_pct, 6.0)} min={1} max={12} step={0.5} unit="%" onChange={(v) => update("wacc_pct", v)} />
             </div>
           </div>
@@ -545,3 +722,4 @@ export default function ScenarioStudioView({
     </div>
   );
 }
+
