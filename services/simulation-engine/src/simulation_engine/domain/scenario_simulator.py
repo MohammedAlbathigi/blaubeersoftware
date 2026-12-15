@@ -163,8 +163,194 @@ def _load_real_netzlast_profile() -> np.ndarray:
     return arr
 
 
-def _load_csv_scenario_demand(p: ScenarioInput, starts: np.ndarray):
-    """Use the prepared load profile without further scaling, DSM or sector additions."""
+def _csv_time_axes(year: int) -> tuple[np.ndarray, np.ndarray]:
+    """Physical UTC slots and corresponding German local labels (2015–2025)."""
+    if not 2015 <= year <= 2025:
+        raise ValueError("CSV-Modus: Zeitachsen nur fuer Basisjahre 2015-2025 definiert.")
+    from datetime import date, timedelta
+
+    def last_sunday(month: int) -> date:
+        end = date(year, month, 31)
+        return end - timedelta(days=(end.weekday() + 1) % 7)
+
+    def epoch(text: str) -> int:
+        return int(np.datetime64(text, "ms").astype(np.int64))
+
+    hour = 3_600_000
+    quarter = 900_000
+    begin = epoch(f"{year}-01-01T00:00:00") - hour
+    end = epoch(f"{year + 1}-01-01T00:00:00") - hour
+    utc = np.arange(begin, end, quarter, dtype=np.int64)
+    spring = epoch(f"{last_sunday(3).isoformat()}T01:00:00")
+    autumn = epoch(f"{last_sunday(10).isoformat()}T01:00:00")
+    local = utc + hour + np.where((utc >= spring) & (utc < autumn), hour, 0)
+    return utc, local
+
+
+def _csv_year_rows(df: pl.DataFrame, year: int) -> pl.DataFrame:
+    begin = int(np.datetime64(f"{year}-01-01", "ms").astype(np.int64))
+    end = int(np.datetime64(f"{year + 1}-01-01", "ms").astype(np.int64))
+    return df.filter((pl.col("start_ms") >= begin) & (pl.col("start_ms") < end))
+
+
+def _compute_csv_generation_frame(
+    year: int, p_neu: dict, p_alt: dict, slots: dict | None
+) -> tuple[pl.DataFrame, str]:
+    """Read the chronological original source for CSV mode only.
+
+    Do not alter the original MS4 importer or its parquet. Keep both occurrences
+    of the autumn clock hour if the raw source proves the full physical sequence.
+    Preserve the existing MS4 scaling and calendar-slot bio/hydro policy.
+    """
+    from simulation_engine.ingestion.smard_pipeline import _normalize_single_gen_csv
+
+    utc, local = _csv_time_axes(year)
+    columns = ["pv_mwh", "wind_onshore_mwh", "wind_offshore_mwh",
+               "biomass_mwh", "hydro_mwh", "other_ee_mwh"]
+    files = [
+        f for f in sorted(RAW_DIR.glob("*.csv"))
+        if "erzeugung" in f.name.lower()
+        and not any(s in f.name.lower() for s in ("installiert", "leistung", "studien"))
+    ]
+    selected = None
+    source = None
+    diagnostics = []
+    for path in files:
+        try:
+            frame = _csv_year_rows(_normalize_single_gen_csv(path), year)
+            if frame.height == 0:
+                continue
+            stamps = frame["start_ms"].to_numpy()
+            diagnostics.append(f"{path.name}: {frame.height} Werte, {len(np.unique(stamps))} eindeutige Zeitstempel")
+            if not np.array_equal(stamps, local):
+                continue
+            values = np.column_stack([frame[c].to_numpy() for c in columns]).astype(np.float64)
+            if not np.isfinite(values).all() or (values < 0).any():
+                diagnostics[-1] += " (ungueltige Erzeugungswerte)"
+                continue
+        except (OSError, ValueError, TypeError, KeyError, pl.exceptions.PolarsError) as exc:
+            diagnostics.append(f"{path.name}: {exc}")
+            continue
+        if selected is None:
+            selected, source = values, path.name
+        elif not np.array_equal(selected, values):
+            raise ValueError(f"CSV-Modus: widerspruechliche vollstaendige Erzeugungsquellen: {source}, {path.name}.")
+    if selected is None:
+        raise ValueError(
+            f"CSV-Modus: keine vollstaendige chronologische Erzeugungs-Originaldatei fuer {year}. "
+            f"Erwartet {len(utc)} physische Viertelstunden inklusive doppelter Herbststunde. "
+            + " | ".join(diagnostics)
+        )
+
+    # Identical installed-capacity scaling as the original generation module.
+    e_pv = selected[:, 0] * (p_neu["pv"] / p_alt["pv"] if p_alt["pv"] > 0 else 0.0)
+    e_won = selected[:, 1] * (p_neu["wind_onshore"] / p_alt["wind_onshore"] if p_alt["wind_onshore"] > 0 else 0.0)
+    e_woff = selected[:, 2] * (p_neu["wind_offshore"] / p_alt["wind_offshore"] if p_alt["wind_offshore"] > 0 else 0.0)
+    if slots is not None:
+        keys = pl.Series("ms", local).cast(pl.Datetime("ms")).dt.strftime("%m-%d %H:%M").to_list()
+        e_bio = np.zeros(len(utc))
+        e_hydro = np.zeros(len(utc))
+        e_other = np.zeros(len(utc))
+        for i, key in enumerate(keys):
+            vals = slots.get(key)
+            if vals is None and key.startswith("02-29 "):
+                vals = slots.get("02-28 " + key[6:])
+            if vals is not None:
+                e_bio[i], e_hydro[i], e_other[i] = vals
+    else:
+        e_bio, e_hydro, e_other = selected[:, 3], selected[:, 4], selected[:, 5]
+
+    total = e_pv + e_won + e_woff + e_bio + e_hydro + e_other
+    frame = pl.DataFrame({
+        "start_ms": utc, "end_ms": utc + 900_000,
+        "weather_year": np.full(len(utc), year, dtype=np.int32),
+        "pv_mwh": np.round(e_pv, 3), "wind_onshore_mwh": np.round(e_won, 3),
+        "wind_offshore_mwh": np.round(e_woff, 3), "biomass_mwh": np.round(e_bio, 3),
+        "hydro_mwh": np.round(e_hydro, 3), "other_ee_mwh": np.round(e_other, 3),
+        "ee_total_mwh": np.round(total, 3),
+    })
+    return frame, source
+
+
+def _csv_profile_match(reference: np.ndarray, demand: np.ndarray) -> dict:
+    """Compare equally normalized profiles, not overwrite the modeled values.
+
+    Original model inputs have whole-MWh resolution. First try an exact
+    proportional match and a rounded-reference match. Otherwise, accept a
+    pointwise deviation of at most the scaled value of 1 historical MWh plus
+    0.05 MWh export tolerance. This is a declared alignment tolerance, not a
+    claim that the source values are identical.
+    """
+    factor = float(demand.sum()) / float(reference.sum())
+    direct = float(np.max(np.abs(reference * factor - demand)))
+    rounded = np.floor(reference + 0.5)
+    rounded_diff = float("inf")
+    if rounded.sum() > 0:
+        rounded_diff = float(np.max(np.abs(
+            rounded * (float(demand.sum()) / float(rounded.sum())) - demand
+        )))
+    if direct <= 0.05:
+        return {"ok": True, "methode": "direkt", "max_abweichung_mwh": direct,
+                "toleranz_mwh": 0.05}
+    if rounded_diff <= 0.05:
+        return {"ok": True, "methode": "historische_werte_auf_ganze_mwh_gerundet",
+                "max_abweichung_mwh": rounded_diff, "toleranz_mwh": 0.05,
+                "max_abweichung_ungerundet_mwh": direct}
+    tolerance = factor * 1.0 + 0.05
+    return {"ok": direct <= tolerance, "methode": "profilvergleich_mit_1_mwh_basistoleranz",
+            "max_abweichung_mwh": direct, "toleranz_mwh": tolerance}
+
+
+def _verify_csv_demand_reference(year: int, demand: np.ndarray) -> dict:
+    """Prove row order against a timestamped historical demand source.
+
+    Scenario CSVs have no timestamps. The original source must have the complete
+    local-clock sequence and match the scenario after a uniform scaling.
+    """
+    from simulation_engine.ingestion.smard_pipeline import _find_col, _extract_time_exprs, _parse_german_col
+
+    _, local = _csv_time_axes(year)
+    files = [
+        f for f in sorted(RAW_DIR.glob("*.csv"))
+        if "verbrauch" in f.name.lower() or "netzlast" in f.name.lower()
+    ]
+    diagnostics = []
+    for path in files:
+        try:
+            raw = pl.read_csv(path, separator=";", infer_schema_length=0, encoding="utf8-lossy")
+            value_col = _find_col(raw.columns, "Gesamt") or _find_col(raw.columns, "Netzlast")
+            if value_col is None:
+                continue
+            s_expr, _ = _extract_time_exprs(raw)
+            frame = _csv_year_rows(raw.select([s_expr, _parse_german_col(value_col).alias("load_mwh")]), year)
+            if frame.height == 0:
+                continue
+            diagnostics.append(f"{path.name}: {frame.height} Werte")
+            if not np.array_equal(frame["start_ms"].to_numpy(), local):
+                diagnostics[-1] += " (Zeitachse nicht exakt)"
+                continue
+            vals = frame["load_mwh"].to_numpy().astype(np.float64)
+            if not np.isfinite(vals).all() or (vals < 0).any() or vals.sum() <= 0:
+                diagnostics[-1] += " (ungueltige Verbrauchswerte)"
+                continue
+            match = _csv_profile_match(vals, demand)
+            diagnostics[-1] += (
+                f" (max. Abweichung {match['max_abweichung_mwh']:.6f} MWh; "
+                f"Toleranz {match['toleranz_mwh']:.6f} MWh)"
+            )
+            if match["ok"]:
+                return {"datei": path.name, **match}
+        except (OSError, ValueError, TypeError, KeyError, pl.exceptions.PolarsError) as exc:
+            diagnostics.append(f"{path.name}: {exc}")
+    raise ValueError(
+        f"CSV-Modus: Verbrauchs-Zeilenreihenfolge fuer {year} nicht nachweisbar. "
+        "Bitte die originale SMARD-Netzlastdatei mit Zeitstempeln in 01-raw bereitstellen. "
+        + " | ".join(diagnostics)
+    )
+
+
+def _load_csv_scenario_demand(p: ScenarioInput, starts: np.ndarray, generation_source: str):
+    """Use the verified prepared load profile unchanged, without DSM or additions."""
     basis = p.weather_year if p.verbrauch_basisjahr is None else p.verbrauch_basisjahr
     if basis != p.weather_year:
         raise ValueError("CSV-Modus: Verbrauchsbasisjahr und Wetterjahr muessen uebereinstimmen.")
@@ -173,16 +359,20 @@ def _load_csv_scenario_demand(p: ScenarioInput, starts: np.ndarray):
         ev_share=p.verbrauch_ev_anteil, flex_share=p.verbrauch_flex_anteil,
     )
     demand = np.asarray(profile["gesamt_mwh"], dtype=np.float64)
-    # The existing generation importer uses naive calendar timestamps (epoch ms).
-    # The demand CSVs currently use row order, not verified timestamps.
-    start = int(np.datetime64(f"{basis}-01-01T00:00:00", "ms").astype(np.int64))
-    stop = int(np.datetime64(f"{basis + 1}-01-01T00:00:00", "ms").astype(np.int64))
-    expected = np.arange(start, stop, 900_000, dtype=np.int64)
+    expected, _ = _csv_time_axes(basis)
     if len(demand) != len(expected) or not np.array_equal(starts, expected):
-        raise ValueError("CSV-Modus: Erzeugungszeitachse unvollstaendig oder nicht im gleichen 15-Minuten-Raster. Keine automatische Kuerzung/Auffuellung.")
+        raise ValueError("CSV-Modus: UTC-Zeitachsen stimmen nicht ueberein.")
+    reference = _verify_csv_demand_reference(basis, demand)
     info = dict(profile["kennzahlen"])
     info["modus"] = "csv"
     info["dsm_aktiv"] = False
+    info["zeitstempel_geprueft"] = True
+    info["zeitbasis"] = "UTC; lokale SMARD-Zeit mit Sommer-/Winterzeit"
+    info["erzeugungsreferenz"] = generation_source
+    info["verbrauchsreferenz"] = reference["datei"]
+    info["zeitachsen_referenzvergleich"] = reference
+    print(f"CSV-ZEITACHSEN OK: {basis}, {len(demand)} Viertelstunden, {info['gesamt_twh']:.6f} TWh", flush=True)
+    print(f"Referenzvergleich: {reference}", flush=True)
     return demand, info
 
 
@@ -224,7 +414,13 @@ def simulate_scenario_15min(p: ScenarioInput) -> dict:
         "hydro": cap25["hydro"],
         "other_ee": cap25["other_ee"],
     }
-    _, gen_df = _compute_year_frame(p.weather_year, p_neu_mw, caps[p.weather_year], cap25, slots)
+    generation_source = None
+    if p.verbrauch_szenario is not None:
+        gen_df, generation_source = _compute_csv_generation_frame(
+            p.weather_year, p_neu_mw, caps[p.weather_year], slots
+        )
+    else:
+        _, gen_df = _compute_year_frame(p.weather_year, p_neu_mw, caps[p.weather_year], cap25, slots)
 
     starts = gen_df["start_ms"].to_numpy()
     gen_pv = gen_df["pv_mwh"].to_numpy()
@@ -237,7 +433,7 @@ def simulate_scenario_15min(p: ScenarioInput) -> dict:
     # 3. Verbrauch: CSV-Modus (optional) oder unveraendertes bisheriges Modell.
     verbrauch_info = None
     if p.verbrauch_szenario is not None:
-        demand, verbrauch_info = _load_csv_scenario_demand(p, starts)
+        demand, verbrauch_info = _load_csv_scenario_demand(p, starts, generation_source)
     else:
         # 3. Echte 15-Min-Netzlast aus 01_Netzlast.csv skaliert auf Szenario-Verbrauch + Water-Filling DSM
         raw_load_prof = _load_real_netzlast_profile()
@@ -464,4 +660,3 @@ def delete_scenario_by_id(scenario_id: str) -> None:
     snap = SCENARIOS_DIR / (scenario_id + ".json")
     if snap.exists():
         snap.unlink()
-
