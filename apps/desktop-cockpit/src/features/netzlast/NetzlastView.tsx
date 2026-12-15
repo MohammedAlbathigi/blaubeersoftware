@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from "react";
 import * as d3 from "d3";
+import CsvNetzlastView from "./CsvNetzlastView";
 import ScenarioBadge from "../../components/layout/ScenarioBadge";
 import { FONT, formatDate } from "../baseline-analysis/smardDataModel";
 import type { ScenarioRecord } from "../scenario-studio/ScenarioStudioView";
@@ -23,7 +24,7 @@ function evalFor(data: ParsedNetzlastData, rec: ScenarioRecord): EvaluatedScenar
   return { ...ev, label: rec.params.name };
 }
 
-export default function NetzlastView({
+function LegacyNetzlastView({
   engineUrl,
   scenario,
   scenarios,
@@ -333,4 +334,12 @@ export default function NetzlastView({
       </div>
     </div>
   );
+}
+
+// Route CSV scenarios to the new demand view. The original implementation stays intact.
+export default function NetzlastView(props: Parameters<typeof LegacyNetzlastView>[0]) {
+  if (props.scenario?.params.verbrauch_szenario != null) {
+    return <CsvNetzlastView engineUrl={props.engineUrl} scenario={props.scenario} onEditInStudio={props.onEditInStudio} />;
+  }
+  return <LegacyNetzlastView {...props} scenarios={props.scenarios.filter(s => s.params.verbrauch_szenario == null)} />;
 }
