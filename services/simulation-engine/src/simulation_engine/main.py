@@ -28,7 +28,7 @@ from simulation_engine.domain.storage_costs_service import (
     update_battery_csv_mix,
 )
 from simulation_engine.ingestion.smard_pipeline import run_smard_ingestion
-
+from simulation_engine.domain.verbrauch_service import router as verbrauch_router
 REQUIRED_PARQUET_COLS = {"start_ms", "end_ms", "nuclear_filled", "generation_total_mwh", "consumption_mwh"}
 
 
@@ -49,7 +49,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Blaubeer Python Engine", lifespan=lifespan)
-
+app.include_router(verbrauch_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
