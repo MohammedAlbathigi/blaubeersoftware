@@ -20,6 +20,17 @@ type VerbrauchKennzahlen = {
   flex_anteil: number;
   lastspitze_gw: number;
   zeitstempel_geprueft: boolean;
+  wp_verfuegbar?: boolean;
+  wp_twh?: number | null;
+  wp_lastspitze_gw?: number | null;
+  wp_anteil?: number | null;
+  wp_profiljahr?: number | null;
+  wp_zeitstempel_geprueft?: boolean;
+  wp_anzahl?: number | null;
+  wp_waermebedarf_kwh_pro_wp?: number | null;
+  wp_jaz?: number | null;
+  rest_ohne_wp_twh?: number | null;
+  ev_max_anteil_mit_wp?: number | null;
 };
 
 export type ScenarioParams = {
@@ -229,11 +240,23 @@ export default function ScenarioStudioView({
     : undefined;
   const evShare = draft.verbrauch_ev_anteil ?? csvKennzahlen?.ev_anteil;
   const flexShare = draft.verbrauch_flex_anteil ?? csvKennzahlen?.flex_anteil;
+  const wpAvailable = csvKennzahlen?.wp_verfuegbar === true
+    && typeof csvKennzahlen.wp_twh === "number" && Number.isFinite(csvKennzahlen.wp_twh)
+    && typeof csvKennzahlen.wp_lastspitze_gw === "number" && Number.isFinite(csvKennzahlen.wp_lastspitze_gw)
+    && typeof csvKennzahlen.ev_max_anteil_mit_wp === "number" && Number.isFinite(csvKennzahlen.ev_max_anteil_mit_wp)
+    && typeof csvKennzahlen.wp_anzahl === "number" && Number.isFinite(csvKennzahlen.wp_anzahl)
+    && typeof csvKennzahlen.wp_waermebedarf_kwh_pro_wp === "number" && Number.isFinite(csvKennzahlen.wp_waermebedarf_kwh_pro_wp)
+    && typeof csvKennzahlen.wp_jaz === "number" && csvKennzahlen.wp_jaz > 0
+    && csvKennzahlen.wp_profiljahr === basisYear && csvKennzahlen.wp_zeitstempel_geprueft === true;
+  const wpTwh = wpAvailable ? csvKennzahlen!.wp_twh! : undefined;
+  const maxEvShare = wpAvailable ? Math.max(0, Math.min(1, csvKennzahlen!.ev_max_anteil_mit_wp!)) : 1;
+  const evTooHigh = evShare !== undefined && evShare > maxEvShare + 1e-10;
   const csvReady = !!csvKennzahlen && !verbrauchLoading && !verbrauchError
     && weatherYearsConfirmed && csvWeatherYears.includes(basisYear)
     && basisYear === draft.weather_year && csvCostYears.includes(draft.target_year)
     && evShare !== undefined && Number.isFinite(evShare) && evShare >= 0 && evShare <= 1
-    && flexShare !== undefined && Number.isFinite(flexShare) && flexShare >= 0 && flexShare <= 1;
+    && flexShare !== undefined && Number.isFinite(flexShare) && flexShare >= 0 && flexShare <= 1
+    && !evTooHigh && (csvKennzahlen.wp_verfuegbar !== true || wpAvailable);
   const csvEvTwh = csvKennzahlen && evShare !== undefined ? csvKennzahlen.gesamt_twh * evShare : undefined;
   const selectableStudyTargets = csvMode
     ? studyTargets.filter((st) => st.target_year === draft.target_year)
@@ -556,7 +579,8 @@ export default function ScenarioStudioView({
                       <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5 }}>
                         <strong>Gesamtverbrauch</strong><strong>{fmt2(csvKennzahlen.gesamt_twh)} TWh</strong>
                       </div>
-                      <SliderRow label="EV-Anteil am Gesamtverbrauch" value={evShare * 100} min={0} max={100} step={0.01} unit="%" onChange={(v) => update("verbrauch_ev_anteil", v / 100)} />
+                      <SliderRow label="EV-Anteil am Gesamtverbrauch" value={evShare * 100} min={0} max={Math.floor(maxEvShare * 10000 + 1e-8) / 100} step={0.01} unit="%" onChange={(v) => update("verbrauch_ev_anteil", v / 100)} />
+                      {evTooHigh && <div role="alert" style={{ fontSize: 11.5, color: "#b91c1c" }}>EV-Anteil zu hoch für dieses WP-Profil. Maximum {fmt2(Math.floor(maxEvShare * 10000 + 1e-8) / 100)} %. EV-Anteil reduzieren oder CSV-Standardwerte laden.</div>}
                       <SliderRow label="Flexibler EV-Anteil" value={flexShare * 100} min={0} max={100} step={1} unit="%" onChange={(v) => update("verbrauch_flex_anteil", v / 100)} />
                       <button type="button" style={BTN} onClick={() => {
                         setDraft((prev) => prev ? { ...prev, verbrauch_ev_anteil: null, verbrauch_flex_anteil: null } : prev);
@@ -564,16 +588,31 @@ export default function ScenarioStudioView({
                       }}>EV-Standardwerte aus CSV</button>
                       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 5, fontSize: 11.5 }}>
                         <span>EV: <strong>{fmt2(csvEvTwh)} TWh</strong></span>
-                        <span>Rest: <strong>{fmt2(csvKennzahlen.gesamt_twh - csvEvTwh)} TWh</strong></span>
+                        <span>{wpAvailable ? "Rest ohne EV & WP" : "Rest inkl. WP"}: <strong>{evTooHigh ? "—" : fmt2(csvKennzahlen.gesamt_twh - csvEvTwh - (wpTwh ?? 0)) + " TWh"}</strong></span>
                         <span>EV flexibel: <strong>{fmt2(csvEvTwh * flexShare)} TWh</strong></span>
                         <span>EV unflexibel: <strong>{fmt2(csvEvTwh * (1 - flexShare))} TWh</strong></span>
                         <span>Lastspitze: <strong>{fmt2(csvKennzahlen.lastspitze_gw)} GW</strong></span>
                         <span>Intervalle: <strong>{fmt0(csvKennzahlen.intervalle)}</strong></span>
                       </div>
-                      <div style={{ fontSize: 11, color: "#64748b" }}>Jahressumme und Anzahl geprüft. Zeitstempel-Zuordnung noch zu validieren.</div>
+                      <div style={{ background: "#f5f3ff", border: "1px solid #ddd6fe", borderRadius: 8, padding: "8px 10px", display: "flex", flexDirection: "column", gap: 5 }}>
+                        <strong style={{ color: "#6d28d9", fontSize: 12.5 }}>Wärmepumpen{wpAvailable ? " · TLP " + basisYear : ""}</strong>
+                        {wpAvailable ? <>
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", fontSize: 12 }}>
+                            <span>Jahresstromverbrauch</span><strong style={{ color: "#6d28d9", fontSize: 16 }}>{fmt2(wpTwh!)} TWh</strong>
+                          </div>
+                          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 5, fontSize: 11.5 }}>
+                            <span>Anlagen: <strong>{fmt2(csvKennzahlen.wp_anzahl! / 1e6)} Mio.</strong></span>
+                            <span>JAZ: <strong>{fmt2(csvKennzahlen.wp_jaz!)}</strong></span>
+                            <span>Wärmebedarf: <strong>{fmt0(csvKennzahlen.wp_waermebedarf_kwh_pro_wp!)} kWh/a je WP</strong></span>
+                            <span>WP-Lastspitze: <strong>{fmt2(csvKennzahlen.wp_lastspitze_gw!)} GW</strong></span>
+                          </div>
+                          <span style={{ fontSize: 11, color: "#5b21b6" }}>Parameter aus wp_parameter.csv. Temperaturprofil: DWD München-Stadt als regionale Referenz. {csvKennzahlen.wp_zeitstempel_geprueft ? "WP-UTC-Raster geprüft." : "WP-Zeitstempel noch nicht geprüft."}</span>
+                        </> : <span style={{ fontSize: 11.5, color: "#475569" }}>{csvKennzahlen.wp_verfuegbar===true?"WP-Kennzahlen unvollständig. Bitte CSV-Daten prüfen.":"Kein separates WP-Profil für "+basisYear+". Wetterprofile nur für 2019 und 2025 vorhanden; Wärmepumpen bleiben im Restverbrauch enthalten."}</span>}
+                      </div>
+                      <div style={{ fontSize: 11, color: "#64748b" }}>Jahressumme und Anzahl geprüft. Ein Abgleich der Gesamtverbrauchs-Zeitachse erfolgt beim Simulieren.</div>
                     </>
                   )}
-                  <div style={{ fontSize: 11, color: "#64748b" }}>Keine zusätzliche Addition von EV, Wärmepumpen oder Industrie-H2. Wärmepumpenprofil folgt später; bis dahin keine separate Aufteilung. Keine Lastverschiebung im CSV-Modus.</div>
+                  <div style={{ fontSize: 11, color: "#64748b" }}>EV und verfügbare WP-Profile sind Anteile des Gesamtverbrauchs. Industrie-H2 bleibt im Rest enthalten. Keine zusätzliche Addition oder Lastverschiebung im CSV-Modus.</div>
                 </>
               ) : (
                 <>
@@ -722,4 +761,3 @@ export default function ScenarioStudioView({
     </div>
   );
 }
-
