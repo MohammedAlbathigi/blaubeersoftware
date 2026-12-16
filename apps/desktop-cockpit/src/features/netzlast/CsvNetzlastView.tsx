@@ -6,12 +6,16 @@ import type { ScenarioRecord } from "../scenario-studio/ScenarioStudioView";
 import { strokeTimeSeries, type UnitMode } from "./netzlastModel";
 
 type Variant = "Min" | "Mittel" | "Max";
-type Summary = { zieljahr: number; basisjahr: number; szenario: Variant; intervalle: number; gesamt_twh: number; ev_anteil: number; flex_anteil: number; lastspitze_gw: number; zeitstempel_geprueft: boolean };
-const COMPONENTS = { gesamt_mwh: "Gesamtverbrauch", ev_mwh: "EV-Verbrauch", rest_mwh: "Restverbrauch", ev_flex_mwh: "EV flexibel", ev_unflex_mwh: "EV unflexibel" } as const;
+type Summary = { zieljahr: number; basisjahr: number; szenario: Variant; intervalle: number; gesamt_twh: number; ev_anteil: number; flex_anteil: number; lastspitze_gw: number; zeitstempel_geprueft: boolean;
+  wp_verfuegbar?: boolean; wp_twh?: number | null; wp_lastspitze_gw?: number | null;
+  rest_ohne_wp_twh?: number | null; wp_profiljahr?: number | null; wp_zeitstempel_geprueft?: boolean;
+};
+const BASE_COMPONENTS = { gesamt_mwh: "Gesamtverbrauch", ev_mwh: "EV-Verbrauch", rest_mwh: "Restverbrauch inkl. WP", ev_flex_mwh: "EV flexibel", ev_unflex_mwh: "EV unflexibel" } as const;
+const COMPONENTS = { ...BASE_COMPONENTS, wp_mwh: "Wärmepumpen", rest_ohne_wp_mwh: "Restverbrauch ohne EV & WP" } as const;
 type Component = keyof typeof COMPONENTS;
 const SECTOR_COLORS: Record<Component, string> = {
   gesamt_mwh: "#1d4ed8", rest_mwh: "#64748b", ev_mwh: "#0f766e",
-  ev_flex_mwh: "#16a34a", ev_unflex_mwh: "#d97706",
+  ev_flex_mwh: "#16a34a", ev_unflex_mwh: "#d97706", wp_mwh: "#7c3aed", rest_ohne_wp_mwh: "#64748b",
 };
 const localShortDate = new Intl.DateTimeFormat("de-DE", {
   timeZone: "Europe/Berlin", day: "2-digit", month: "2-digit",
@@ -21,7 +25,9 @@ const localFullDate = new Intl.DateTimeFormat("de-DE", {
   timeZone: "Europe/Berlin", day: "2-digit", month: "2-digit", year: "numeric",
   hour: "2-digit", minute: "2-digit", timeZoneName: "short",
 });
-type Profile = { kennzahlen: Summary } & Record<Component, Float64Array>;
+type BaseComponent = keyof typeof BASE_COMPONENTS;
+type WpComponent = "wp_mwh" | "rest_ohne_wp_mwh";
+type Profile = { kennzahlen: Summary } & Record<BaseComponent, Float64Array> & Partial<Record<WpComponent, Float64Array>>;
 const variants: Variant[] = ["Min", "Mittel", "Max"];
 const basisYears = Array.from({length:11}, (_,i)=>2015+i);
 const options = [2030, 2045].flatMap(y => variants.map(s => ({ year: y, scenario: s, id: `${y}_${s}`, label: `${y} ${s}` })));
@@ -51,8 +57,8 @@ export async function fetchCsvNetzlast(engineUrl: string, year: number, basis: n
   const raw = await json(engineUrl + "/verbrauch/profil?" + q, signal);
   const k: Summary = raw.kennzahlen;
   if (!k || k.zieljahr !== year || k.basisjahr !== basis || k.szenario !== variant || k.intervalle !== intervals(basis)) throw new Error("Verbrauchsprofil: falsches Szenario oder Intervallzahl.");
-  const arrays = {} as Record<Component, Float64Array>;
-  for (const name of Object.keys(COMPONENTS) as Component[]) {
+  const arrays = {} as Record<BaseComponent, Float64Array>;
+  for (const name of Object.keys(BASE_COMPONENTS) as BaseComponent[]) {
     const values = raw[name];
     if (!Array.isArray(values) || values.length !== k.intervalle || values.some(v => typeof v !== "number" || !Number.isFinite(v) || v < 0)) throw new Error("Ungültige Verbrauchswerte: " + name);
     arrays[name] = Float64Array.from(values);
@@ -61,7 +67,29 @@ export async function fetchCsvNetzlast(engineUrl: string, year: number, basis: n
     if (Math.abs(arrays.gesamt_mwh[i]-arrays.ev_mwh[i]-arrays.rest_mwh[i]) > 1e-6 || Math.abs(arrays.ev_mwh[i]-arrays.ev_flex_mwh[i]-arrays.ev_unflex_mwh[i]) > 1e-6) throw new Error("Energiebilanz verletzt, Intervall " + i);
   }
   if (!Number.isFinite(k.gesamt_twh) || !Number.isFinite(k.lastspitze_gw) || Math.abs(sum(arrays.gesamt_mwh)/1e6-k.gesamt_twh)>1e-6 || Math.abs(peak(arrays.gesamt_mwh)*.004-k.lastspitze_gw)>1e-6) throw new Error("Kennzahlen stimmen nicht mit Zeitreihe überein.");
-  return { kennzahlen: k, ...arrays };
+  const wpArrays: Partial<Record<WpComponent, Float64Array>> = {};
+  if (k.wp_verfuegbar === true) {
+    if (k.wp_profiljahr !== basis || k.wp_zeitstempel_geprueft !== true || (basis !== 2019 && basis !== 2025))
+      throw new Error("WP-Profil: Basisjahr oder UTC-Raster ungültig.");
+    for (const name of ["wp_mwh","rest_ohne_wp_mwh"] as WpComponent[]) {
+      const vals = raw[name];
+      if (!Array.isArray(vals) || vals.length !== k.intervalle || vals.some(v=>typeof v!=="number"||!Number.isFinite(v)||v<0))
+        throw new Error("Ungültige Wärmepumpen-Aufteilung: "+name);
+      wpArrays[name] = Float64Array.from(vals);
+    }
+    const wp=wpArrays.wp_mwh!, rest=wpArrays.rest_ohne_wp_mwh!;
+    for(let i=0;i<k.intervalle;i++) {
+      if(Math.abs(arrays.gesamt_mwh[i]-arrays.ev_mwh[i]-wp[i]-rest[i])>1e-6 ||
+         Math.abs(arrays.rest_mwh[i]-wp[i]-rest[i])>1e-6)
+        throw new Error("WP-Energiebilanz verletzt, Intervall "+i);
+    }
+    if(typeof k.wp_twh!=="number"||!Number.isFinite(k.wp_twh)||typeof k.wp_lastspitze_gw!=="number"||!Number.isFinite(k.wp_lastspitze_gw)
+       ||typeof k.rest_ohne_wp_twh!=="number"||!Number.isFinite(k.rest_ohne_wp_twh)
+       ||Math.abs(sum(wp)/1e6-k.wp_twh)>1e-6||Math.abs(peak(wp)*.004-k.wp_lastspitze_gw)>1e-6
+       ||Math.abs(sum(rest)/1e6-k.rest_ohne_wp_twh)>1e-6)
+      throw new Error("WP-Kennzahlen stimmen nicht mit Zeitreihe überein.");
+  }
+  return { kennzahlen: k, ...arrays, ...wpArrays };
 }
 
 export default function CsvNetzlastView({ engineUrl, scenario, onEditInStudio }: { engineUrl: string; scenario: ScenarioRecord; onEditInStudio: () => void }) {
@@ -73,7 +101,7 @@ export default function CsvNetzlastView({ engineUrl, scenario, onEditInStudio }:
   const ev = saved?.ev_anteil ?? p.verbrauch_ev_anteil ?? undefined;
   const flex = saved?.flex_anteil ?? p.verbrauch_flex_anteil ?? undefined;
   const key = `${year}_${variant}`;
-  const mainKey = `${engineUrl}|${p.scenario_id}|${basis}|${key}|${ev}|${flex}|${scenario.result.total_demand_twh}|${saved?.lastspitze_gw}`;
+  const mainKey = `${engineUrl}|${p.scenario_id}|${basis}|${key}|${ev}|${flex}|${scenario.result.total_demand_twh}|${saved?.lastspitze_gw}|${saved?.wp_twh}`;
   const [mainState,setMain] = useState<{key:string; data?:Profile; error?:string} | null>(null);
   const [compareId,setCompareId] = useState("2030_Min");
   const [compareState,setCompare] = useState<{key:string; data?:Profile; error?:string} | null>(null);
@@ -83,7 +111,7 @@ export default function CsvNetzlastView({ engineUrl, scenario, onEditInStudio }:
   const [tab,setTab] = useState<"timeseries"|"comparison"|"sectors"|"basis">("timeseries");
   const [scenarioMetric,setScenarioMetric] = useState<"energy"|"peak">("energy");
   const [basisCompareId,setBasisCompareId] = useState(key);
-  const [sectorFocus,setSectorFocus] = useState<"all"|"ev">("all");
+  const [sectorFocus,setSectorFocus] = useState<"all"|"ev"|"wp">("all");
   const [winQ,setWinQ] = useState(672);
   const [start,setStart] = useState(0);
   const [peakFocus,setPeakFocus] = useState(false);
@@ -131,23 +159,32 @@ export default function CsvNetzlastView({ engineUrl, scenario, onEditInStudio }:
     return ()=>controller.abort();
   },[summaryKey]);
 
-  const values=main?.[component], cmpValues=comparison?.[component];
+  const wpAvailable=!!main && main.kennzahlen.wp_verfuegbar===true && !!main.wp_mwh && !!main.rest_ohne_wp_mwh;
+  const restComponent: Component = wpAvailable ? "rest_ohne_wp_mwh" : "rest_mwh";
+  const componentOptions: Component[] = ["gesamt_mwh",restComponent,"ev_mwh","ev_flex_mwh","ev_unflex_mwh",...(wpAvailable?["wp_mwh" as const]:[])];
+  const activeComponent: Component = componentOptions.includes(component) ? component : (component==="rest_mwh"||component==="rest_ohne_wp_mwh"?restComponent:"gesamt_mwh");
+  const activeSectorFocus = sectorFocus==="wp"&&!wpAvailable?"all":sectorFocus;
+  const values=main?.[activeComponent], cmpValues=comparison?.[activeComponent];
   const count=values?.length??0, win=Math.min(count,winQ), s0=Math.max(0,Math.min(start,count-win));
   const unit=unitMode==="powerGw"?.004:1, unitName=unitMode==="powerGw"?" GW":" MWh";
   // Saved CSV simulations now use a verified physical UTC axis starting at
   // local midnight (CET). Use the actual German clock incl. DST when verified.
   const verifiedAxis = saved?.zeitstempel_geprueft === true;
   const timeAt=(i:number)=>new Date(Date.UTC(basis,0,1)-(verifiedAxis?3600000:0)+i*900000);
-  const sectorComponents=useMemo<Component[]>(()=>sectorFocus==="ev"
+  const sectorComponents=useMemo<Component[]>(()=>activeSectorFocus==="ev"
     ? ["ev_mwh","ev_flex_mwh","ev_unflex_mwh"]
-    : ["rest_mwh","gesamt_mwh","ev_mwh","ev_flex_mwh","ev_unflex_mwh"],[sectorFocus]);
+    : activeSectorFocus==="wp" ? ["wp_mwh"]
+    : [restComponent,"gesamt_mwh","ev_mwh",...(wpAvailable?["wp_mwh" as const]:[]),"ev_flex_mwh","ev_unflex_mwh"],[activeSectorFocus,restComponent,wpAvailable]);
   const plotLines=useMemo(()=>{
     if(!main||!values||tab==="comparison"||tab==="basis")return [];
-    if(tab==="sectors")return sectorComponents.map(c=>({label:COMPONENTS[c],data:main[c],color:SECTOR_COLORS[c],width:c==="gesamt_mwh"||c==="ev_mwh"?2.2:1.75}));
+    if(tab==="sectors")return sectorComponents.flatMap(c=>{
+      const data=main[c];
+      return data?[{label:COMPONENTS[c],data,color:SECTOR_COLORS[c],width:c==="gesamt_mwh"||c==="ev_mwh"||c==="wp_mwh"?2.2:1.75}]:[];
+    });
     const first={label:year+" "+variant+" (aktiv)",data:values,color:"#2563eb",width:2.2};
     return cmpValues?[{label:cmp.label+" (Vergleich)",data:cmpValues,color:"#ea580c",width:1.9},first]:[first];
   },[main,values,cmpValues,tab,sectorComponents,year,variant,cmp.label]);
-  const peakComponent: Component = tab==="sectors" ? (sectorFocus==="ev"?"ev_mwh":"gesamt_mwh") : component;
+  const peakComponent: Component = tab==="sectors" ? (activeSectorFocus==="ev"?"ev_mwh":activeSectorFocus==="wp"?"wp_mwh":"gesamt_mwh") : activeComponent;
   const focusValues=main?.[peakComponent];
   const bars=useMemo(()=>options.flatMap(o=>{
     const s=currentSummaries?.rows.find(r=>r.zieljahr===o.year&&r.szenario===o.scenario&&r.basisjahr===basis);
@@ -247,11 +284,13 @@ export default function CsvNetzlastView({ engineUrl, scenario, onEditInStudio }:
 
   if(!main||!values)return <div style={{padding:24,fontFamily:FONT}}><ScenarioBadge scenario={scenario} onEditInStudio={onEditInStudio}/><p role={mainState?.key===mainKey&&mainState.error?"alert":undefined}>{mainState?.key===mainKey&&mainState.error?mainState.error:"Lade CSV-Netzlast …"}</p></div>;
   const total=main.kennzahlen.gesamt_twh, evTwh=sum(main.ev_mwh)/1e6;
-  const restTwh=sum(main.rest_mwh)/1e6, flexTwh=sum(main.ev_flex_mwh)/1e6, unflexTwh=sum(main.ev_unflex_mwh)/1e6;
+  const restTwh=sum(main[restComponent]!)/1e6, flexTwh=sum(main.ev_flex_mwh)/1e6, unflexTwh=sum(main.ev_unflex_mwh)/1e6;
+  const wpTwh=wpAvailable?sum(main.wp_mwh!)/1e6:undefined;
   const share=(value:number,denom:number)=>denom>0?100*value/denom:0;
   const sectorItems=[
-    {label:"Reststromverbrauch",value:restTwh,color:SECTOR_COLORS.rest_mwh,share:share(restTwh,total),base:"Gesamt"},
+    {label:wpAvailable?"Restverbrauch ohne EV & WP":"Restverbrauch inkl. WP",value:restTwh,color:SECTOR_COLORS.rest_mwh,share:share(restTwh,total),base:"Gesamt"},
     {label:"E-Auto-Verbrauch",value:evTwh,color:SECTOR_COLORS.ev_mwh,share:share(evTwh,total),base:"Gesamt"},
+    ...(wpTwh!==undefined?[{label:"Wärmepumpen",value:wpTwh,color:SECTOR_COLORS.wp_mwh,share:share(wpTwh,total),base:"Gesamt"}]:[]),
     {label:"EV flexibel",value:flexTwh,color:SECTOR_COLORS.ev_flex_mwh,share:share(flexTwh,evTwh),base:"EV"},
     {label:"EV unflexibel",value:unflexTwh,color:SECTOR_COLORS.ev_unflex_mwh,share:share(unflexTwh,evTwh),base:"EV"},
   ];
@@ -272,7 +311,7 @@ export default function CsvNetzlastView({ engineUrl, scenario, onEditInStudio }:
     </div>
     <section aria-label="Sektorenkopplung" style={{...CARD,flexShrink:0,display:"flex",flexDirection:"column",gap:8}}>
       <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:8,flexWrap:"wrap"}}>
-        <strong style={{fontSize:13}}>Sektorenkopplung · E-Mobilität</strong>
+        <strong style={{fontSize:13}}>Sektorenkopplung · E-Mobilität{wpAvailable?" & Wärmepumpen":""}</strong>
         <button type="button" onClick={()=>{setTab("sectors");setPeakFocus(false);}} style={tab==="sectors"?TAB:BTN}>Lastkurven anzeigen</button>
       </div>
       <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(130px,1fr))",gap:10}}>
@@ -284,10 +323,11 @@ export default function CsvNetzlastView({ engineUrl, scenario, onEditInStudio }:
       </div>
       <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(210px,1fr))",gap:14}}>
         <div>
-          <div style={{fontSize:11,color:"#475569",marginBottom:4}}>Gesamt = Rest + E-Autos</div>
-          <div role="img" aria-label="Gesamtverbrauch: Rest und E-Autos" style={{height:8,display:"flex",overflow:"hidden",borderRadius:4,background:"#e2e8f0"}}>
+          <div style={{fontSize:11,color:"#475569",marginBottom:4}}>Gesamt = Rest + E-Autos{wpAvailable?" + Wärmepumpen":""}</div>
+          <div role="img" aria-label={wpAvailable?"Gesamtverbrauch: Rest, E-Autos und Wärmepumpen":"Gesamtverbrauch: Rest und E-Autos"} style={{height:8,display:"flex",overflow:"hidden",borderRadius:4,background:"#e2e8f0"}}>
             <div style={{width:share(restTwh,total)+"%",background:SECTOR_COLORS.rest_mwh}}/>
             <div style={{width:share(evTwh,total)+"%",background:SECTOR_COLORS.ev_mwh}}/>
+            {wpTwh!==undefined&&<div style={{width:share(wpTwh,total)+"%",background:SECTOR_COLORS.wp_mwh}}/>}
           </div>
         </div>
         <div>
@@ -298,15 +338,15 @@ export default function CsvNetzlastView({ engineUrl, scenario, onEditInStudio }:
           </div>
         </div>
       </div>
-      <div style={{fontSize:11,color:"#64748b"}}>EV-Teilkurven: proportionale Modellanteile, kein gemessenes Ladeprofil. Wärmepumpen und Elektrolyse noch nicht separat aufgeteilt. Keine Lastverschiebung.</div>
+      <div style={{fontSize:11,color:"#64748b"}}>EV-Teilkurven: proportionale Modellanteile, kein gemessenes Ladeprofil. {wpAvailable?"WP-Teilkurve: temperaturabhängiges TLP mit regionalem DWD-Referenzwetter München-Stadt.":"Wärmepumpen für dieses Basisjahr nicht separat aufgeteilt (Profile nur 2019 und 2025)."} Elektrolyse bleibt im Restverbrauch. Keine Lastverschiebung.</div>
     </section>
     <div style={{...CARD,flex:1,minHeight:260,display:"flex",flexDirection:"column",gap:8}}>
       <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,flexWrap:"wrap",flexShrink:0}}>
         <div style={{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap"}}><button type="button" onClick={()=>{setTab("timeseries");setPeakFocus(false);}} style={tab==="timeseries"?TAB:BTN}>15-Minuten-Verlauf</button><button type="button" onClick={()=>{setTab("sectors");setPeakFocus(false);}} style={tab==="sectors"?TAB:BTN}>Sektorenkopplung</button><button type="button" onClick={()=>{setTab("comparison");setPeakFocus(false);}} style={tab==="comparison"?TAB:BTN}>6 Szenarien (TWh & Peak)</button><button type="button" onClick={()=>{setTab("basis");setPeakFocus(false);}} style={tab==="basis"?TAB:BTN}>Basisjahre 2015–2025</button>
           {tab==="comparison"&&<><button type="button" onClick={()=>setScenarioMetric("energy")} style={scenarioMetric==="energy"?TAB:BTN}>Jahresverbrauch [TWh]</button><button type="button" onClick={()=>setScenarioMetric("peak")} style={scenarioMetric==="peak"?TAB:BTN}>Lastspitze [GW]</button></>}
           {tab==="basis"&&<label style={{fontSize:12,color:"#475569"}}>Verbrauchsszenario: <select aria-label="Szenario für Basisjahrvergleich" value={basisCompare.id} onChange={e=>setBasisCompareId(e.target.value)} style={BTN}>{options.map(o=><option key={o.id} value={o.id}>{o.label}</option>)}</select></label>}
-          {tab==="timeseries"&&<select aria-label="Verbrauchsbereich" value={component} onChange={e=>{setComponent(e.target.value as Component);setPeakFocus(false);}} style={BTN}>{(Object.keys(COMPONENTS) as Component[]).map(c=><option key={c} value={c}>{COMPONENTS[c]}</option>)}</select>}
-          {tab==="sectors"&&<><button type="button" onClick={()=>{setSectorFocus("all");setPeakFocus(false);}} style={sectorFocus==="all"?TAB:BTN}>Alle Komponenten</button><button type="button" onClick={()=>{setSectorFocus("ev");setPeakFocus(false);}} style={sectorFocus==="ev"?TAB:BTN}>Nur E-Autos</button></>}
+          {tab==="timeseries"&&<select aria-label="Verbrauchsbereich" value={activeComponent} onChange={e=>{setComponent(e.target.value as Component);setPeakFocus(false);}} style={BTN}>{componentOptions.map(c=><option key={c} value={c}>{COMPONENTS[c]}</option>)}</select>}
+          {tab==="sectors"&&<><button type="button" onClick={()=>{setSectorFocus("all");setPeakFocus(false);}} style={activeSectorFocus==="all"?TAB:BTN}>Alle Komponenten</button><button type="button" onClick={()=>{setSectorFocus("ev");setPeakFocus(false);}} style={activeSectorFocus==="ev"?TAB:BTN}>Nur E-Autos</button>{wpAvailable&&<button type="button" onClick={()=>{setSectorFocus("wp");setPeakFocus(false);}} style={activeSectorFocus==="wp"?TAB:BTN}>Nur Wärmepumpen</button>}</>}
           {!barGraph&&<>{([["1 Tag",96],["7 Tage",672],["30 Tage",2880],["Gesamtjahr",count]] as [string,number][]).map(([label,q])=><button key={label} type="button" onClick={()=>{setWinQ(q);setPeakFocus(false);}} style={winQ===q&&!peakFocus?TAB:BTN}>{label}</button>)}<button type="button" style={peakFocus?TAB:BTN} aria-pressed={peakFocus} onClick={showPeak}>Spitzenlast-Fokus</button></>}
         </div>
         {!barGraph&&<div style={{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap"}}>{count>win&&<input aria-label="Zeitraum verschieben" type="range" min={0} max={count-win} value={s0} onChange={e=>{setStart(Number(e.target.value));setPeakFocus(false);}} style={{width:130,accentColor:"#2563eb"}}/>}<button type="button" onClick={()=>setUnitMode("powerGw")} style={unitMode==="powerGw"?TAB:BTN}>Mittlere Leistung [GW]</button><button type="button" onClick={()=>setUnitMode("energyMwh")} style={unitMode==="energyMwh"?TAB:BTN}>Energie je 15 min [MWh]</button></div>}
@@ -317,7 +357,7 @@ export default function CsvNetzlastView({ engineUrl, scenario, onEditInStudio }:
           {item.label}
         </span>)}
         {peakInWindow&&<span style={{display:"inline-flex",alignItems:"center",gap:5}}><span style={{width:18,borderTop:"2px dashed #be123c",display:"inline-block"}}/>Jahresspitze</span>}
-        {tab==="timeseries"&&<span>{COMPONENTS[component]} · Peak {f2.format(peak(values)*.004)} GW</span>}
+        {tab==="timeseries"&&<span>{COMPONENTS[activeComponent]} · Peak {f2.format(peak(values)*.004)} GW</span>}
         {tab==="sectors"&&<span>Aktives Szenario: {year} {variant} · Basis {basis}</span>}
         {tab==="comparison"&&<span>Basisjahr {basis} · {barMetric==="peak"?"Lastspitze":"Jahresverbrauch"} · {currentSummaries?`${bars.length}/6 geladen`:"Lade Szenarien …"}</span>}
         {tab==="basis"&&<span>{basisCompare.label} · Lastspitzenvergleich · {currentSummaries?`${basisBars.length}/11 Basisjahre`:"Lade Basisjahre …"}</span>}
